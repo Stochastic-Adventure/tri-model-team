@@ -1,0 +1,186 @@
+#!/usr/bin/env python3
+"""Strictly fenced Claude Code UI/visual/layout wrapper for tri-model orchestration.
+
+Uses Claude Code's native `--restricted` flag (no Bash/shell execution, no WebFetch,
+file tools confined to target directories, refuses writes to git/settings/config).
+Never hardcodes model or effort: follows Claude CLI defaults unless overridden via
+--model / --effort (or TRI_CLAUDE_MODEL / TRI_CLAUDE_EFFORT).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+from pathlib import Path
+
+VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+UI_SYSTEM_GUARD = (
+    "You are acting strictly as a frontend UI, visual design, layout, typography, CSS, and "
+    "motion specialist. ONLY read and edit frontend/UI/styling/presentational files inside "
+    "the requested directory. NEVER modify backend logic, API contracts, database code, auth, "
+    "deployment scripts, tests, or project config files. If a backend or API change is needed, "
+    "do NOT edit it—list it under 'Required Backend/API Changes' for the coordinator. Keep UI "
+    "copy concise and avoid verbose explanatory paragraphs (the coordinator will polish copy). "
+    "At the end, list every file you modified and briefly summarize the visual/layout changes."
+)
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="claude-ui",
+        description="Delegate frontend/UI/layout/visual tasks to Claude in --restricted mode.",
+    )
+    p.add_argument("target_dir", help="Frontend directory or isolated worktree to confine Claude to.")
+    p.add_argument("task", help="UI/design task prompt (use '-' to read prompt from stdin).")
+    p.add_argument(
+        "--plan",
+        action="store_true",
+        help="Read-only design/layout proposal mode (--permission-mode plan, no file edits).",
+    )
+    p.add_argument(
+        "--model",
+        default=os.environ.get("TRI_CLAUDE_MODEL") or None,
+        help="Optional Claude model/alias override (e.g., fable, opus, sonnet).",
+    )
+    p.add_argument(
+        "--effort",
+        choices=VALID_EFFORTS,
+        default=os.environ.get("TRI_CLAUDE_EFFORT") or None,
+        help="Optional reasoning effort override (low|medium|high|xhigh|max).",
+    )
+    p.add_argument(
+        "--max-budget-usd",
+        type=str,
+        default=os.environ.get("TRI_CLAUDE_MAX_BUDGET") or None,
+        help="Optional USD spending cap for this invocation.",
+    )
+    p.add_argument(
+        "--resume",
+        metavar="SESSION_ID",
+        help="Resume a previous claude-ui session ID for visual iteration.",
+    )
+    p.add_argument(
+        "--add-dir",
+        action="append",
+        default=[],
+        help="Optional extra directory Claude may read/reference (repeatable).",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the resolved claude command and prompt without executing.",
+    )
+    return p.parse_args()
+
+
+def git_status_short(directory: Path) -> str | None:
+    res = subprocess.run(
+        ["git", "status", "--short"],
+        cwd=directory,
+        text=True,
+        capture_output=True,
+    )
+    if res.returncode != 0:
+        return None
+    return res.stdout.strip()
+
+
+def main() -> int:
+    args = parse_args()
+    target = Path(args.target_dir).expanduser().resolve()
+    if not target.is_dir():
+        print(f"[claude-ui] Error: target directory does not exist: {target}", file=sys.stderr)
+        return 2
+
+    raw_task = sys.stdin.read() if args.task == "-" else args.task
+    if not raw_task.strip():
+        print("[claude-ui] Error: task prompt is empty.", file=sys.stderr)
+        return 2
+
+    perm_mode = "plan" if args.plan else "acceptEdits"
+    cmd = [
+        "claude",
+        "-p",
+        "--restricted",
+        "--permission-mode",
+        perm_mode,
+        "--permission-prompts",
+        "none",
+        "--output-format",
+        "json",
+        "--append-system-prompt",
+        UI_SYSTEM_GUARD,
+    ]
+    if args.model:
+        cmd += ["--model", args.model]
+    if args.effort:
+        cmd += ["--effort", args.effort]
+    if args.max_budget_usd:
+        cmd += ["--max-budget-usd", args.max_budget_usd]
+    if args.resume:
+        cmd += ["--resume", args.resume]
+    for extra_dir in args.add_dir:
+        cmd += ["--add-dir", str(Path(extra_dir).expanduser().resolve())]
+
+    if args.dry_run:
+        print(f"[claude-ui] cwd: {target}")
+        print(f"[claude-ui] cmd: {shlex.join(cmd)}")
+        print("[claude-ui] --- prompt ---")
+        print(raw_task.strip())
+        return 0
+
+    proc = subprocess.run(
+        cmd,
+        cwd=target,
+        input=raw_task.strip() + "\n",
+        text=True,
+        capture_output=True,
+    )
+
+    session_id = None
+    cost_usd = None
+    result_text = None
+
+    raw_out = proc.stdout.strip()
+    if raw_out:
+        try:
+            payload = json.loads(raw_out)
+            if isinstance(payload, dict):
+                result_text = payload.get("result")
+                session_id = payload.get("session_id")
+                cost_usd = payload.get("total_cost_usd")
+        except json.JSONDecodeError:
+            result_text = raw_out
+
+    if result_text:
+        print(result_text)
+    elif raw_out:
+        print(raw_out)
+
+    if proc.returncode != 0 and proc.stderr.strip():
+        print("\n[claude-ui] stderr:", file=sys.stderr)
+        print(proc.stderr.strip(), file=sys.stderr)
+
+    print("\n---")
+    print(f"[claude-ui] mode: {perm_mode} (--restricted) | exit_code: {proc.returncode}")
+    print(f"[claude-ui] model: {args.model or '(cli default)'} | effort: {args.effort or '(cli default)'}")
+    if session_id:
+        print(f"[claude-ui] session_id: {session_id}")
+    if cost_usd is not None:
+        print(f"[claude-ui] total_cost_usd: {cost_usd}")
+    if not args.plan:
+        status = git_status_short(target)
+        if status is not None:
+            print("[claude-ui] git_status (verify UI-only scope):")
+            print(status if status else "(clean)")
+
+    return proc.returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

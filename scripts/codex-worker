@@ -1,0 +1,235 @@
+#!/usr/bin/env python3
+"""Isolated Codex worker wrapper for tri-model orchestration.
+
+Never hardcodes a model or reasoning effort: by default it follows the user's
+local Codex CLI configuration, and allows dynamic overrides via --model /
+--effort (or TRI_CODEX_MODEL / TRI_CODEX_EFFORT).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shlex
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+
+PREAMBLE = """\
+[Orchestrator Dispatch Rules]
+- Stay strictly within the requested scope and target directory.
+- Follow the specified interfaces and acceptance criteria exactly.
+- Do NOT run `git commit` or `git push` unless the task explicitly asks for it.
+- Do NOT claim checks or tests passed unless you actually ran them; cite exact commands and outcomes.
+- End your final message with a concise summary:
+  1. Files changed (or investigated, if read-only)
+  2. Verification commands run and results
+  3. Any open risks or assumptions
+"""
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="codex-worker",
+        description="Dispatch a scoped task to Codex (workspace-write or read-only).",
+    )
+    p.add_argument("target_dir", help="Repository or git worktree directory to operate in.")
+    p.add_argument("task", help="Task prompt (use '-' to read prompt from stdin).")
+    p.add_argument(
+        "--model",
+        default=os.environ.get("TRI_CODEX_MODEL") or None,
+        help="Optional Codex model override (default: follow ~/.codex/config.toml).",
+    )
+    p.add_argument(
+        "--effort",
+        choices=VALID_EFFORTS,
+        default=os.environ.get("TRI_CODEX_EFFORT") or None,
+        help="Optional reasoning effort override (low|medium|high|xhigh|max).",
+    )
+    p.add_argument(
+        "--read-only",
+        action="store_true",
+        help="Run in read-only sandbox (for deep code investigation or second-opinion plans).",
+    )
+    p.add_argument(
+        "--worktree",
+        action="store_true",
+        help="Ask Codex to create a managed git worktree (fresh runs only).",
+    )
+    p.add_argument(
+        "--resume",
+        metavar="SESSION_ID",
+        help="Resume an existing Codex session ID (or 'last' for most recent).",
+    )
+    p.add_argument(
+        "-i",
+        "--image",
+        action="append",
+        default=[],
+        help="Optional image file(s) to attach (repeatable).",
+    )
+    p.add_argument(
+        "--ephemeral",
+        action="store_true",
+        help="Do not persist session files to disk.",
+    )
+    p.add_argument(
+        "--skip-git-repo-check",
+        action="store_true",
+        help="Allow running outside a Git repository.",
+    )
+    p.add_argument(
+        "-o",
+        "--output",
+        help="Optional file path to also save the final message.",
+    )
+    p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print the resolved codex command and prompt without executing.",
+    )
+    return p.parse_args()
+
+
+def extract_session_id(jsonl_text: str) -> str | None:
+    for line in jsonl_text.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        for key in ("thread_id", "session_id"):
+            val = obj.get(key)
+            if isinstance(val, str) and val:
+                return val
+        for parent in ("thread", "session"):
+            sub = obj.get(parent)
+            if isinstance(sub, dict):
+                val = sub.get("id")
+                if isinstance(val, str) and val:
+                    return val
+    return None
+
+
+def git_status_short(directory: Path) -> str | None:
+    res = subprocess.run(
+        ["git", "status", "--short"],
+        cwd=directory,
+        text=True,
+        capture_output=True,
+    )
+    if res.returncode != 0:
+        return None
+    return res.stdout.strip()
+
+
+def main() -> int:
+    args = parse_args()
+    target = Path(args.target_dir).expanduser().resolve()
+    if not target.is_dir():
+        print(f"[codex-worker] Error: target directory does not exist: {target}", file=sys.stderr)
+        return 2
+
+    raw_task = sys.stdin.read() if args.task == "-" else args.task
+    if not raw_task.strip():
+        print("[codex-worker] Error: task prompt is empty.", file=sys.stderr)
+        return 2
+
+    if args.resume:
+        full_prompt = raw_task.strip()
+    else:
+        mode_note = "Mode: READ-ONLY (do not modify files).\n" if args.read_only else ""
+        full_prompt = f"{PREAMBLE}{mode_note}\n[Task]\n{raw_task.strip()}\n"
+
+    with tempfile.NamedTemporaryFile(prefix="codex-worker-", suffix=".md", delete=False) as tf:
+        tmp_out = Path(tf.name)
+
+    try:
+        if args.resume:
+            cmd = ["codex", "exec", "resume"]
+            if args.model:
+                cmd += ["-m", args.model]
+            if args.effort:
+                cmd += ["-c", f'model_reasoning_effort="{args.effort}"']
+            for img in args.image:
+                cmd += ["-i", str(Path(img).expanduser().resolve())]
+            if args.ephemeral:
+                cmd.append("--ephemeral")
+            if args.skip_git_repo_check:
+                cmd.append("--skip-git-repo-check")
+            cmd += ["--json", "-o", str(tmp_out)]
+            if args.resume.lower() == "last":
+                cmd += ["--last", "-"]
+            else:
+                cmd += [args.resume, "-"]
+        else:
+            sandbox = "read-only" if args.read_only else "workspace-write"
+            cmd = ["codex", "exec", "-s", sandbox, "-C", str(target)]
+            if args.worktree:
+                cmd.append("--worktree")
+            if args.model:
+                cmd += ["-m", args.model]
+            if args.effort:
+                cmd += ["-c", f'model_reasoning_effort="{args.effort}"']
+            for img in args.image:
+                cmd += ["-i", str(Path(img).expanduser().resolve())]
+            if args.ephemeral:
+                cmd.append("--ephemeral")
+            if args.skip_git_repo_check:
+                cmd.append("--skip-git-repo-check")
+            cmd += ["--json", "-o", str(tmp_out), "-"]
+
+        if args.dry_run:
+            print(f"[codex-worker] cwd: {target}")
+            print(f"[codex-worker] cmd: {shlex.join(cmd)}")
+            print("[codex-worker] --- prompt ---")
+            print(full_prompt)
+            return 0
+
+        proc = subprocess.run(
+            cmd,
+            cwd=target,
+            input=full_prompt,
+            text=True,
+            capture_output=True,
+        )
+
+        session_id = extract_session_id(proc.stdout)
+        final_msg = tmp_out.read_text(encoding="utf-8").strip() if tmp_out.exists() else ""
+
+        if args.output and final_msg:
+            Path(args.output).expanduser().write_text(final_msg + "\n", encoding="utf-8")
+
+        if final_msg:
+            print(final_msg)
+        elif proc.stdout.strip():
+            print(proc.stdout.strip())
+
+        if proc.returncode != 0 and proc.stderr.strip():
+            print("\n[codex-worker] stderr:", file=sys.stderr)
+            print(proc.stderr.strip(), file=sys.stderr)
+
+        print("\n---")
+        print(f"[codex-worker] exit_code: {proc.returncode}")
+        print(f"[codex-worker] model: {args.model or '(cli default)'} | effort: {args.effort or '(cli default)'}")
+        if session_id:
+            print(f"[codex-worker] session_id: {session_id}")
+        if not args.read_only:
+            status = git_status_short(target)
+            if status is not None:
+                print("[codex-worker] git_status:")
+                print(status if status else "(clean)")
+
+        return proc.returncode
+    finally:
+        tmp_out.unlink(missing_ok=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
