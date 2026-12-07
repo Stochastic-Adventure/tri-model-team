@@ -19,8 +19,7 @@ Scripts live in this skill's `scripts/` directory:
 - `scripts/tri-usage` — live `agy` quota check + local rolling 5h/7d usage ledger (`status`, `check`)
 - Legacy direct wrappers (`scripts/codex-worker`, `scripts/codex-review`, `scripts/claude-ui`) remain available for compatibility, but prefer `scripts/tri-run`.
 
-Absolute base path:
-`/home/volaswing/.gemini/config/skills/tri-model-team/scripts/`
+Absolute base path: resolve `<skill_dir>` to the directory containing this `SKILL.md` (or invoke `tri-run`, `tri-usage`, `tri-config` directly if linked onto `PATH` via `<skill_dir>/scripts/tri-config install-bins`).
 
 ---
 
@@ -29,7 +28,7 @@ Absolute base path:
 Before dispatching any non-trivial task, run the pre-flight usage check:
 
 ```bash
-/home/volaswing/.gemini/config/skills/tri-model-team/scripts/tri-usage check --target <repo_dir>
+<skill_dir>/scripts/tri-usage check --target <repo_dir>
 ```
 
 - `agy` (Gemini) checks **live** 5-hour and weekly remaining quota via `agy usage --json`.
@@ -52,10 +51,10 @@ Defaults live in [team.toml](./team.toml) and can be overridden globally (`~/.co
 
 ### Interactive Configuration (Terminal TUI vs. Inside `agy` Chat)
 
-- **In a regular terminal**: run `tri-config` (or `/home/volaswing/.gemini/config/skills/tri-model-team/scripts/tri-config`) for an interactive arrow-key TUI (like `npx skills`) to pick **provider, model, and effort** (`low|medium|high|xhigh|max`) for each role and save to global or repo config.
+- **In a regular terminal**: run `tri-config` (or `<skill_dir>/scripts/tri-config`) for an interactive arrow-key TUI (like `npx skills`) to pick **provider, model, and effort** (`low|medium|high|xhigh|max`) for each role and save to global or repo config.
 - **Inside `agy` chat** (no interactive TTY attached to tool calls): whenever the user asks to configure or change the team setup, use `ask_question` to let them pick **Role → Provider → Model → Effort → Scope (`global` / `repo`)**, then persist with:
   ```bash
-  /home/volaswing/.gemini/config/skills/tri-model-team/scripts/tri-config set \
+  <skill_dir>/scripts/tri-config set \
     --role <orchestrator|worker|reviewer|ui_designer> \
     --provider <agy|codex|claude> --model <model|default> \
     --effort <default|low|medium|high|xhigh|max> --scope <global|repo>
@@ -71,7 +70,7 @@ When the user asks to swap a role in chat (for one task or the whole session), t
 
 Inspect active effective config at any time:
 ```bash
-/home/volaswing/.gemini/config/skills/tri-model-team/scripts/tri-run config --target <repo_dir>
+<skill_dir>/scripts/tri-run config --target <repo_dir>
 ```
 
 ---
@@ -82,14 +81,14 @@ Inspect active effective config at any time:
 1. Research the codebase yourself (cite exact `file:line`) and draft a concise plan.
 2. For high-stakes architecture or hard bugs, optionally get an unanchored read-only check from the worker:
    ```bash
-   /home/volaswing/.gemini/config/skills/tri-model-team/scripts/tri-run worker \
+   <skill_dir>/scripts/tri-run worker \
      --read-only <repo_dir> "Raw goal, facts, and constraints..."
    ```
 
 ### B. Code Implementation (`worker`)
 Never write implementation code yourself when `can_edit_code = false`. Dispatch to the configured `worker`:
 ```bash
-/home/volaswing/.gemini/config/skills/tri-model-team/scripts/tri-run worker \
+<skill_dir>/scripts/tri-run worker \
   [--provider P] [--model M] [--effort E] [--worktree] <target_dir> \
   "Interface, scope, files, and acceptance criteria..."
 ```
@@ -98,7 +97,7 @@ Never write implementation code yourself when `can_edit_code = false`. Dispatch 
 
 ### C. Frontend UI / Visual / Layout (`ui_designer`)
 ```bash
-/home/volaswing/.gemini/config/skills/tri-model-team/scripts/tri-run ui_designer \
+<skill_dir>/scripts/tri-run ui_designer \
   [--provider P] [--model M] [--effort E] [--plan] [--max-budget-usd N] <frontend_dir> \
   "Visual goal, component scope, design system constraints, and explicit non-goals..."
 ```
@@ -108,7 +107,7 @@ Never write implementation code yourself when `can_edit_code = false`. Dispatch 
 Before committing or finishing any substantial change:
 1. Run **Round 1**:
    ```bash
-   /home/volaswing/.gemini/config/skills/tri-model-team/scripts/tri-run reviewer \
+   <skill_dir>/scripts/tri-run reviewer \
      [--provider P] [--model M] [--effort E] [--uncommitted | --base main | --commit SHA] \
      --round 1 <repo_dir>
    ```
