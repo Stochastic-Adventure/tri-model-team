@@ -1,0 +1,65 @@
+# Default 4-role configuration for tri-model-team.
+#
+# Override precedence (highest to lowest):
+#   1. CLI flags (--provider, --model, --effort, etc.)
+#   2. Environment variables (TRI_<ROLE>_PROVIDER, TRI_<ROLE>_MODEL, TRI_<ROLE>_EFFORT)
+#   3. Repo-local config: <repo>/.agents/tri-model-team.toml
+#   4. User-local config: ~/.config/tri-model-team/team.toml
+#   5. This file (skill defaults)
+#
+# Supported providers:
+#   - "agy"    : Antigravity CLI (Gemini 4 Neon/Carbon/Hydrogen, or 3P models via agy)
+#   - "codex"  : Codex CLI (GPT family, e.g. gpt-6.2-astra)
+#   - "claude" : Claude Code CLI (Claude family, e.g. fable)
+
+[roles.orchestrator]
+provider = "agy"
+model = ""                # empty = inherit active CLI/session model (e.g. "gemini-4-neon-medium")
+effort = ""
+can_edit_code = false     # strict separation: orchestrator researches, plans, verifies — never writes code itself
+
+[roles.worker]
+provider = "codex"
+model = ""                # empty = inherit CLI default (e.g. "gpt-6.2-astra", "gemini-4-carbon-high", "fable")
+effort = ""
+
+[roles.reviewer]
+provider = "claude"
+model = "fable"           # default: Claude Fable; swappable to e.g. provider="agy" + "gemini-4-carbon-high" or provider="codex" + "gpt-6.2-astra"
+effort = ""
+default_rounds = 1        # 1 round by default; round 2 only if user asks or round 1 has BLOCKERs
+max_rounds = 2            # hard cap to prevent endless review loops
+auto_sensitive_effort = "xhigh"
+banned_models = [
+  "opus-5-5",
+  "opus-5.5",
+  "opus",
+  "sonnet",
+  "haiku",
+  "mini",
+  "nano",
+  "flash",
+  "hydrogen",
+  "terra",
+  "luna",
+  "sol",
+]
+
+[roles.ui_designer]
+provider = "claude"
+model = ""                # empty = inherit Claude CLI default (e.g. "fable")
+effort = ""
+restricted = true         # enforces --restricted (no Bash/shell, UI files only) when provider = "claude"
+
+[usage]
+min_remaining_pct = 10    # warn and pause below 10% remaining (5h or weekly)
+ledger_path = "~/.local/state/tri-model-team/usage.jsonl"
+
+# Optional soft budgets for CLIs without a native live quota query (0 = track usage without blocking)
+[usage.soft_budgets.codex]
+tokens_5h = 0
+tokens_weekly = 0
+
+[usage.soft_budgets.claude]
+usd_5h = 0.0
+usd_weekly = 0.0

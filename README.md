@@ -1,34 +1,72 @@
 # tri-model-team
 
-An Antigravity (`agy`) skill for orchestrating multi-model software engineering:
-- **Antigravity (Gemini)** as coordinator, codebase researcher, and copy/UX polisher
-- **Codex (GPT)** via `scripts/codex-worker` and `scripts/codex-review` for backend/algorithm/data work and 2-round pre-merge code reviews
-- **Claude Code** via `scripts/claude-ui` in strictly fenced `--restricted` mode for frontend UI, visual design, and layout
+An Antigravity (`agy`) skill for orchestrating a **configurable 4-role multi-model software engineering team** across **Gemini (`agy`)**, **Codex (`codex`)**, and **Claude Code (`claude`)**.
 
-## Install on Another `agy` Machine
+## 4 Configurable Roles
 
-Clone directly into your Antigravity skills directory:
+| Role | Default | Purpose |
+|---|---|---|
+| **Orchestrator** | `agy` (Gemini) | Thinker, researcher, planner, test runner, communicator (`can_edit_code = false` by default — never writes implementation code itself) |
+| **Worker** | `codex` (GPT) | Actual code writer (hot-swappable to `agy` or `claude`) |
+| **Reviewer** | `claude` (`fable`) | Read-only code review gate — **1 round by default** (max 2), with a code-enforced **banned-models list** (`opus-5-5`, `opus`, `sonnet`, `haiku`, `mini`, `nano`, `flash`, `hydrogen`, `terra`, `luna`, `sol`) |
+| **UI Designer** | `claude` (`--restricted`) | Frontend UI, layout, CSS, and motion (hot-swappable to `agy` or `codex`) |
+
+Every role's `provider`, `model`, and `effort` can be changed independently via:
+1. CLI flags (`--provider`, `--model`, `--effort`)
+2. Environment variables (`TRI_WORKER_PROVIDER`, `TRI_REVIEWER_MODEL`, etc.)
+3. Per-repo config: `<repo>/.agents/tri-model-team.toml`
+4. User-global config: `~/.config/tri-model-team/team.toml`
+5. Skill default: [`team.toml`](./team.toml)
+
+## Pre-Flight Usage Gate & Ledger
+
+- `scripts/tri-usage status` — shows live 5-hour & weekly remaining quota from `agy usage --json`, plus a local rolling 5h/7d usage ledger (`~/.local/state/tri-model-team/usage.jsonl`) for `agy`, `codex`, and `claude`.
+- `scripts/tri-usage check` — pre-flight gate run before dispatching tasks. Exits `10` (`LOW_QUOTA`) when remaining quota drops below `min_remaining_pct` (default `10%`), prompting the orchestrator to pause and ask the user whether to switch models.
+- Runtime rate-limit errors exit `11` (`RATE_LIMITED`) and log to the ledger so subsequent checks warn automatically.
+
+## Installation
+
+### Via `skills` CLI
+
+```bash
+npx skills add Stochastic-Adventure/tri-model-team -g
+```
+
+### Manual Clone (Antigravity Global)
 
 ```bash
 mkdir -p ~/.gemini/config/skills
-git clone https://github.com/Stochastic-Adventure/tri-model-team.git ~/.gemini/config/skills/tri-model-team
+git clone https://github.com/Stochastic-Adventure/tri-model-team.git \
+  ~/.gemini/config/skills/tri-model-team
+chmod +x ~/.gemini/config/skills/tri-model-team/scripts/*
 ```
 
-Ensure the wrapper scripts remain executable (preserved by Git):
+## Quick Examples
 
 ```bash
-chmod +x ~/.gemini/config/skills/tri-model-team/scripts/*
+# View resolved 4-role configuration
+scripts/tri-run config
+
+# Check live quota & local usage ledger
+scripts/tri-usage status
+scripts/tri-usage check
+
+# Dispatch worker using Gemini Carbon instead of Codex
+scripts/tri-run worker --provider agy --model gemini-4-carbon-high /path/to/repo "Implement feature X"
+
+# Run Round 1 review with default Reviewer (Claude Fable)
+scripts/tri-run reviewer --round 1 /path/to/repo
+
+# Switch Reviewer to Codex Astra
+scripts/tri-run reviewer --provider codex --model gpt-6.2-astra /path/to/repo
+
+# Banned low-tier model is blocked automatically (exit 21)
+scripts/tri-run reviewer --provider claude --model opus-5-5 /path/to/repo
 ```
 
 ## Prerequisites
 
-- Python 3
-- [`codex`](https://github.com/openai/codex) CLI installed and authenticated (`codex login`)
-- [`claude`](https://docs.anthropic.com/en/docs/claude-code) CLI installed and authenticated (`claude auth`)
-
-## Contents
-
-- `SKILL.md` — skill instructions and workflows loaded by `agy`
-- `scripts/codex-worker` — isolated Codex worker wrapper (`workspace-write` / `--read-only`, `--resume`, `--worktree`)
-- `scripts/codex-review` — two-tier Codex code review gate with a 2-round cap and sensitive-path escalation
-- `scripts/claude-ui` — strictly fenced Claude Code UI/visual/layout wrapper (`--restricted`, no shell/Bash)
+- Python 3.11+ (uses stdlib `tomllib`, zero external packages)
+- [`agy`](https://antigravity.google) CLI (for Gemini roles and live `agy usage` checks)
+- [`codex`](https://github.com/openai/codex) CLI (`codex login`)
+- [`claude`](https://docs.anthropic.com/en/docs/claude-code) CLI (`claude auth`)

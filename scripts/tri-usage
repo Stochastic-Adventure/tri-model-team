@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""Usage tracker and pre-flight quota gate for tri-model-team.
+
+Subcommands:
+  status  Show live agy quota + local rolling 5h/weekly ledger for all providers.
+  check   Pre-flight check for a role or provider/model; exits 10 if below threshold.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tri_common as tc
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="tri-usage",
+        description="Check live quota and local usage ledger for tri-model-team.",
+    )
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    for name in ("status", "check"):
+        sp = sub.add_parser(name)
+        sp.add_argument("--target", default=".", help="Optional repo dir for per-repo team.toml lookup.")
+        sp.add_argument("--config", help="Optional explicit team.toml path.")
+        sp.add_argument("--role", choices=tc.VALID_ROLES, help="Check a specific configured role.")
+        sp.add_argument("--provider", choices=tc.VALID_PROVIDERS, help="Override provider to check.")
+        sp.add_argument("--model", help="Override model to check.")
+        sp.add_argument("--min-pct", type=float, help="Override minimum remaining %% threshold.")
+        sp.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
+    return p.parse_args()
+
+
+def print_status_text(cfg: dict, live: dict, ledger: dict) -> None:
+    threshold = cfg.get("usage", {}).get("min_remaining_pct", 10)
+    print(f"=== tri-model-team Usage Status (pause threshold: < {threshold}% remaining) ===")
+
+    print("\n[Live Quota — agy (Antigravity / Gemini)]")
+    if live.get("available"):
+        for g in live.get("groups", []):
+            print(f"  {g['name']}:")
+            for b in g.get("buckets", []):
+                pct = b.get("remaining_pct")
+                pct_str = f"{pct:.1f}%" if pct is not None else "n/a"
+                flag = "  <-- LOW" if (pct is not None and pct < threshold) else ""
+                print(f"    - {b['window']:6s}: {pct_str:>6s} remaining (resets {b.get('reset_time')}){flag}")
+    else:
+        print(f"  unavailable ({live.get('error')})")
+
+    print("\n[Local Rolling Usage Ledger (5h / 7d)]")
+    for prov in tc.VALID_PROVIDERS:
+        s = ledger[prov]
+        rl = f" | RECENT RATE LIMIT @ {s['last_rate_limit_ts']}" if s["recent_rate_limit"] else ""
+        print(
+            f"  {prov:6s}: 5h={s['runs_5h']} runs, {s['tokens_5h']:,} tok, ${s['usd_5h']:.3f} | "
+            f"7d={s['runs_weekly']} runs, {s['tokens_weekly']:,} tok, ${s['usd_weekly']:.3f}{rl}"
+        )
+
+    print("\n[Active Role Assignments]")
+    for role in tc.VALID_ROLES:
+        r = cfg.get("roles", {}).get(role, {})
+        print(
+            f"  {role:12s}: provider={r.get('provider')} | "
+            f"model={r.get('model') or '(cli default)'} | effort={r.get('effort') or '(cli default)'}"
+        )
+
+
+def main() -> int:
+    args = parse_args()
+    target = Path(args.target) if args.target else None
+    explicit = Path(args.config) if args.config else None
+    cfg, sources = tc.load_config(target_dir=target, explicit_config=explicit)
+    ledger = tc.summarize_ledger(tc.read_usage_ledger(cfg))
+
+    if args.cmd == "status":
+        live = tc.fetch_agy_live_usage()
+        if args.json:
+            print(json.dumps({"sources": sources, "live_agy": live, "ledger": ledger, "roles": cfg.get("roles")}, indent=2))
+        else:
+            print_status_text(cfg, live, ledger)
+        return 0
+
+    # cmd == "check"
+    targets: list[tuple[str, str, str | None]] = []
+    if args.provider:
+        targets.append((args.role or "custom", args.provider, args.model))
+    elif args.role:
+        rc = cfg.get("roles", {}).get(args.role, {})
+        targets.append((args.role, rc.get("provider", "agy"), args.model or rc.get("model") or None))
+    else:
+        for role in tc.VALID_ROLES:
+            rc = cfg.get("roles", {}).get(role, {})
+            targets.append((role, rc.get("provider", "agy"), rc.get("model") or None))
+
+    need_agy = any(p == "agy" for _, p, _ in targets)
+    live = tc.fetch_agy_live_usage() if need_agy else None
+
+    results = {}
+    all_ok = True
+    for role, prov, mod in targets:
+        res = tc.evaluate_usage_gate(
+            cfg,
+            provider=prov,
+            model=mod,
+            min_remaining_pct=args.min_pct,
+            agy_live=live,
+            ledger_summary=ledger,
+        )
+        results[role] = res
+        if not res["ok"]:
+            all_ok = False
+
+    if args.json:
+        print(json.dumps({"ok": all_ok, "checks": results}, indent=2))
+    else:
+        for role, res in results.items():
+            d = res["details"]
+            status = "OK" if res["ok"] else "LOW_QUOTA"
+            print(f"[tri-usage] {role:12s} ({d['provider']}/{d['model']}): {status}")
+            for w in res["warnings"]:
+                print(f"  WARNING: {w}")
+        if not all_ok:
+            print(
+                "\n[tri-usage] ACTION REQUIRED: Usage is below threshold. "
+                "Pause and ask the user whether to proceed anyway or switch this role to another model/provider."
+            )
+
+    return 0 if all_ok else tc.EXIT_LOW_QUOTA
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

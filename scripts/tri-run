@@ -1,0 +1,664 @@
+#!/usr/bin/env python3
+"""Unified 4-role dispatcher for tri-model-team.
+
+Supports hot-swapping any role (orchestrator, worker, reviewer, ui_designer) across
+any provider (agy / codex / claude) and model via team.toml, env vars, or CLI flags.
+Enforces:
+  - Pre-flight usage limit check (exits 10 when remaining quota < threshold)
+  - Reviewer model ban list (exits 21 when a banned/low-tier model is requested)
+  - Review round cap (default 1 round; max 2 rounds; exits 20 if > max_rounds)
+  - Automatic usage ledger logging + rate-limit detection (exits 11 on rate limit)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tri_common as tc
+
+WORKER_PREAMBLE = """\
+[Orchestrator Dispatch Rules]
+- Stay strictly within the requested scope and target directory.
+- Follow the specified interfaces and acceptance criteria exactly.
+- Do NOT run `git commit` or `git push` unless the task explicitly asks for it.
+- Do NOT claim checks or tests passed unless you actually ran them; cite exact commands and outcomes.
+- End your final message with a concise summary:
+  1. Files changed (or investigated, if read-only)
+  2. Verification commands run and results
+  3. Any open risks or assumptions
+"""
+
+UI_SYSTEM_GUARD = (
+    "You are acting strictly as a frontend UI, visual design, layout, typography, CSS, and "
+    "motion specialist. ONLY read and edit frontend/UI/styling/presentational files inside "
+    "the requested directory. NEVER modify backend logic, API contracts, database code, auth, "
+    "deployment scripts, tests, or project config files. If a backend or API change is needed, "
+    "do NOT edit it—list it under 'Required Backend/API Changes' for the coordinator. Keep UI "
+    "copy concise and avoid verbose explanatory paragraphs (the coordinator will polish copy). "
+    "At the end, list every file you modified and briefly summarize the visual/layout changes."
+)
+
+SENSITIVE_PATTERN = re.compile(
+    r"(auth|login|oauth|token|secret|credential|perm|acl|rbac|"
+    r"pay|billing|invoice|money|price|order|trade|position|wallet|"
+    r"deploy|prod|migration|webhook|notify|email|mail|slack|feishu|telegram)",
+    re.IGNORECASE,
+)
+
+REVIEW_TEMPLATE = """\
+Perform a strict, pragmatic code review (Round {round_num} of {max_rounds}).
+
+Classify EVERY finding into strictly one of two levels:
+1. **BLOCKER** — ONLY issues that can cause wrong financial/numeric calculation, data loss or corruption,
+   auth/permission bypass or security leak, wrong external message/notification, production outage,
+   or a concrete runtime bug/regression. Every BLOCKER MUST state:
+   - exact `file:line`
+   - concrete trigger scenario (how it actually happens, not far-fetched coincidence)
+   - minimal fix direction
+2. **SUGGESTION** — Style, maintainability, refactoring, or unlikely edge cases. Record briefly; do NOT block merge.
+
+Rules:
+- Do NOT modify any files. This is a strictly read-only code review.
+- Do NOT nitpick or invent multi-coincidence theoretical failures as BLOCKERs.
+- If this is Round 2, focus strictly on verifying Round 1 fixes and any regressions introduced by those fixes.
+- End with a one-line verdict: `VERDICT: PASS` (zero BLOCKERs) or `VERDICT: BLOCK (<N> blockers)`.
+{extra_block}
+"""
+
+
+def git_status_short(directory: Path) -> str | None:
+    res = subprocess.run(["git", "status", "--short"], cwd=directory, text=True, capture_output=True)
+    return res.stdout.strip() if res.returncode == 0 else None
+
+
+def detect_changed_files(repo: Path, base: str | None, commit: str | None) -> list[str]:
+    if base:
+        cmd = ["git", "diff", "--name-only", f"{base}...HEAD"]
+    elif commit:
+        cmd = ["git", "diff-tree", "--no-commit-id", "--name-only", "-r", commit]
+    else:
+        res1 = subprocess.run(["git", "diff", "--name-only", "HEAD"], cwd=repo, text=True, capture_output=True)
+        res2 = subprocess.run(
+            ["git", "ls-files", "--others", "--exclude-standard"], cwd=repo, text=True, capture_output=True
+        )
+        files: list[str] = []
+        if res1.returncode == 0:
+            files.extend(l.strip() for l in res1.stdout.splitlines() if l.strip())
+        if res2.returncode == 0:
+            files.extend(l.strip() for l in res2.stdout.splitlines() if l.strip())
+        return sorted(set(files))
+    res = subprocess.run(cmd, cwd=repo, text=True, capture_output=True)
+    return sorted({l.strip() for l in res.stdout.splitlines() if l.strip()}) if res.returncode == 0 else []
+
+
+def collect_review_diff(repo: Path, base: str | None, commit: str | None, max_chars: int = 80000) -> str:
+    if base:
+        res = subprocess.run(["git", "diff", f"{base}...HEAD"], cwd=repo, text=True, capture_output=True)
+        diff_text = res.stdout
+    elif commit:
+        res = subprocess.run(["git", "show", commit], cwd=repo, text=True, capture_output=True)
+        diff_text = res.stdout
+    else:
+        res = subprocess.run(["git", "diff", "HEAD"], cwd=repo, text=True, capture_output=True)
+        diff_text = res.stdout
+    if len(diff_text) > max_chars:
+        diff_text = diff_text[:max_chars] + f"\n\n... [diff truncated at {max_chars} chars; inspect repo files directly] ..."
+    return diff_text
+
+
+def parse_codex_jsonl(jsonl_text: str) -> tuple[str | None, dict[str, int]]:
+    session_id = None
+    usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    for line in jsonl_text.splitlines():
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if session_id is None:
+            for key in ("thread_id", "session_id"):
+                val = obj.get(key)
+                if isinstance(val, str) and val:
+                    session_id = val
+            for parent in ("thread", "session"):
+                sub = obj.get(parent)
+                if isinstance(sub, dict) and isinstance(sub.get("id"), str):
+                    session_id = sub["id"]
+        u = obj.get("usage")
+        if isinstance(u, dict):
+            inp = int(u.get("input_tokens") or 0)
+            out = int(u.get("output_tokens") or 0)
+            if inp or out:
+                usage["input_tokens"] += inp
+                usage["output_tokens"] += out
+                usage["total_tokens"] = usage["input_tokens"] + usage["output_tokens"]
+    return session_id, usage
+
+
+def parse_claude_json(raw_out: str) -> tuple[str | None, str | None, float | None, dict[str, int]]:
+    usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    if not raw_out.strip():
+        return None, None, None, usage
+    try:
+        payload = json.loads(raw_out.strip())
+    except json.JSONDecodeError:
+        return raw_out.strip(), None, None, usage
+    if not isinstance(payload, dict):
+        return raw_out.strip(), None, None, usage
+    u = payload.get("usage") or {}
+    if isinstance(u, dict):
+        inp = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0)
+        out = int(u.get("output_tokens") or 0)
+        usage = {"input_tokens": inp, "output_tokens": out, "total_tokens": inp + out}
+    cost = payload.get("total_cost_usd")
+    return payload.get("result"), payload.get("session_id"), float(cost) if cost is not None else None, usage
+
+
+def parse_agy_json(raw_out: str) -> tuple[str | None, str | None, dict[str, int]]:
+    usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    if not raw_out.strip():
+        return None, None, usage
+    try:
+        payload = json.loads(raw_out.strip())
+    except json.JSONDecodeError:
+        return raw_out.strip(), None, usage
+    if not isinstance(payload, dict):
+        return raw_out.strip(), None, usage
+    u = payload.get("usage") or {}
+    if isinstance(u, dict):
+        inp = int(u.get("input_tokens") or 0)
+        out = int(u.get("output_tokens") or 0)
+        tot = int(u.get("total_tokens") or (inp + out))
+        usage = {"input_tokens": inp, "output_tokens": out, "total_tokens": tot}
+    return payload.get("response"), payload.get("conversation_id") or None, usage
+
+
+def run_preflight(cfg: dict[str, Any], role: str, provider: str, model: str | None, skip: bool) -> int:
+    if skip:
+        return 0
+    gate = tc.evaluate_usage_gate(cfg, provider=provider, model=model)
+    if not gate["ok"]:
+        print(f"[tri-run] PRE-FLIGHT USAGE STOP for {role} ({provider}/{model or 'default'}):", file=sys.stderr)
+        for w in gate["warnings"]:
+            print(f"  - {w}", file=sys.stderr)
+        print(
+            "[tri-run] Pause and ask the user whether to switch this role to another model/provider "
+            "(or re-run with --skip-usage-check to force).",
+            file=sys.stderr,
+        )
+        return tc.EXIT_LOW_QUOTA
+    return 0
+
+
+def add_common_flags(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--provider", choices=tc.VALID_PROVIDERS, help="Override provider (agy|codex|claude).")
+    p.add_argument("--model", help="Override model name/alias.")
+    p.add_argument("--effort", choices=tc.VALID_EFFORTS, help="Override reasoning effort.")
+    p.add_argument("--config", help="Optional explicit team.toml path.")
+    p.add_argument("--skip-usage-check", action="store_true", help="Bypass pre-flight usage limit check.")
+    p.add_argument("--dry-run", action="store_true", help="Print resolved command and prompt without executing.")
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(prog="tri-run", description="Unified 4-role dispatcher for tri-model-team.")
+    sub = p.add_subparsers(dest="role", required=True)
+
+    # config
+    sc = sub.add_parser("config", help="Show resolved 4-role configuration.")
+    sc.add_argument("--target", default=".", help="Optional repo directory for per-repo override lookup.")
+    sc.add_argument("--config", help="Optional explicit team.toml path.")
+    sc.add_argument("--json", action="store_true", help="Print JSON.")
+
+    # orchestrator
+    so = sub.add_parser("orchestrator", help="Show or launch the configured orchestrator.")
+    add_common_flags(so)
+    so.add_argument("target_dir", nargs="?", default=".", help="Workspace directory.")
+    so.add_argument("task", nargs="?", default="", help="Optional prompt to run in print mode.")
+
+    # worker
+    sw = sub.add_parser("worker", help="Dispatch an implementation or investigation task to the configured worker.")
+    add_common_flags(sw)
+    sw.add_argument("target_dir", help="Repository or worktree directory.")
+    sw.add_argument("task", help="Task prompt (use '-' for stdin).")
+    sw.add_argument("--read-only", action="store_true", help="Run in read-only mode.")
+    sw.add_argument("--worktree", action="store_true", help="Use managed git worktree (codex only).")
+    sw.add_argument("--resume", metavar="SESSION_ID", help="Resume a previous session ID.")
+    sw.add_argument("-i", "--image", action="append", default=[], help="Attach image(s) (codex only).")
+    sw.add_argument("--ephemeral", action="store_true", help="Do not persist session (codex only).")
+    sw.add_argument("--skip-git-repo-check", action="store_true", help="Allow non-git directory (codex).")
+    sw.add_argument("-o", "--output", help="Save final output to file.")
+
+    # reviewer
+    sr = sub.add_parser("reviewer", help="Run a read-only code review using the configured reviewer.")
+    add_common_flags(sr)
+    sr.add_argument("repo_dir", nargs="?", default=".", help="Git repository to review.")
+    scope = sr.add_mutually_exclusive_group()
+    scope.add_argument("--uncommitted", action="store_true", help="Review uncommitted changes (default).")
+    scope.add_argument("--base", metavar="BRANCH", help="Review changes against base branch.")
+    scope.add_argument("--commit", metavar="SHA", help="Review a specific commit.")
+    sr.add_argument("--round", type=int, default=1, help="Review round number (default: 1).")
+    sr.add_argument("--title", help="Optional review title (codex only).")
+    sr.add_argument("--extra", default="", help="Extra review focus instructions.")
+    sr.add_argument("--no-auto-sensitive", action="store_true", help="Disable auto-sensitive effort bump.")
+    sr.add_argument("--allow-banned", action="store_true", help="Explicitly override reviewer banned_models check.")
+    sr.add_argument("-o", "--output", help="Save review report to file.")
+
+    # ui_designer
+    su = sub.add_parser("ui_designer", help="Dispatch a UI/visual/layout task to the configured UI designer.")
+    add_common_flags(su)
+    su.add_argument("target_dir", help="Frontend directory or worktree.")
+    su.add_argument("task", help="UI/design prompt (use '-' for stdin).")
+    su.add_argument("--plan", action="store_true", help="Read-only design proposal mode.")
+    su.add_argument("--max-budget-usd", help="Optional USD cap (claude only).")
+    su.add_argument("--resume", metavar="SESSION_ID", help="Resume previous UI session.")
+    su.add_argument("--add-dir", action="append", default=[], help="Extra readable directory.")
+
+    return p.parse_args()
+
+
+def resolve_role(cfg: dict[str, Any], role: str, args: argparse.Namespace) -> tuple[str, str | None, str | None, dict[str, Any]]:
+    rc = cfg.get("roles", {}).get(role, {})
+    provider = getattr(args, "provider", None) or rc.get("provider")
+    model = getattr(args, "model", None) or rc.get("model") or None
+    effort = getattr(args, "effort", None) or rc.get("effort") or None
+    return provider, model, effort, rc
+
+
+def dispatch_cli(
+    *,
+    cfg: dict[str, Any],
+    role: str,
+    provider: str,
+    model: str | None,
+    effort: str | None,
+    target: Path,
+    prompt: str,
+    read_only: bool,
+    restricted_ui: bool = False,
+    system_guard: str | None = None,
+    codex_review_args: list[str] | None = None,
+    resume: str | None = None,
+    worktree: bool = False,
+    images: list[str] | None = None,
+    ephemeral: bool = False,
+    skip_git_repo_check: bool = False,
+    max_budget_usd: str | None = None,
+    add_dirs: list[str] | None = None,
+    output_file: str | None = None,
+    dry_run: bool = False,
+) -> int:
+    tmp_out: Path | None = None
+    try:
+        if provider == "codex":
+            with tempfile.NamedTemporaryFile(prefix=f"tri-{role}-", suffix=".md", delete=False) as tf:
+                tmp_out = Path(tf.name)
+            if codex_review_args is not None:
+                cmd = ["codex", "exec", "review", *codex_review_args]
+                if model:
+                    cmd += ["-m", model]
+                if effort:
+                    cmd += ["-c", f'model_reasoning_effort="{effort}"']
+                cmd += ["-o", str(tmp_out), "-"]
+            elif resume:
+                cmd = ["codex", "exec", "resume"]
+                if model:
+                    cmd += ["-m", model]
+                if effort:
+                    cmd += ["-c", f'model_reasoning_effort="{effort}"']
+                for img in images or []:
+                    cmd += ["-i", str(Path(img).expanduser().resolve())]
+                if ephemeral:
+                    cmd.append("--ephemeral")
+                if skip_git_repo_check:
+                    cmd.append("--skip-git-repo-check")
+                cmd += ["--json", "-o", str(tmp_out)]
+                cmd += ["--last", "-"] if resume.lower() == "last" else [resume, "-"]
+            else:
+                sandbox = "read-only" if read_only else "workspace-write"
+                cmd = ["codex", "exec", "-s", sandbox, "-C", str(target)]
+                if worktree:
+                    cmd.append("--worktree")
+                if model:
+                    cmd += ["-m", model]
+                if effort:
+                    cmd += ["-c", f'model_reasoning_effort="{effort}"']
+                for img in images or []:
+                    cmd += ["-i", str(Path(img).expanduser().resolve())]
+                if ephemeral:
+                    cmd.append("--ephemeral")
+                if skip_git_repo_check:
+                    cmd.append("--skip-git-repo-check")
+                cmd += ["--json", "-o", str(tmp_out), "-"]
+
+        elif provider == "claude":
+            perm_mode = "plan" if read_only else "acceptEdits"
+            cmd = ["claude", "-p"]
+            if restricted_ui:
+                cmd.append("--restricted")
+            cmd += ["--permission-mode", perm_mode, "--permission-prompts", "none", "--output-format", "json"]
+            if system_guard:
+                cmd += ["--append-system-prompt", system_guard]
+            if model:
+                cmd += ["--model", model]
+            if effort:
+                cmd += ["--effort", effort]
+            if max_budget_usd:
+                cmd += ["--max-budget-usd", max_budget_usd]
+            if resume:
+                cmd += ["--resume", resume]
+            for d in add_dirs or []:
+                cmd += ["--add-dir", str(Path(d).expanduser().resolve())]
+
+        elif provider == "agy":
+            mode = "plan" if read_only else "accept-edits"
+            cmd = ["agy", "-p", "--mode", mode, "--output-format", "json", "--sandbox"]
+            if model:
+                cmd += ["--model", model]
+            if effort:
+                cmd += ["--effort", effort]
+            if resume:
+                cmd += ["--resume", resume]
+            for d in add_dirs or []:
+                cmd += ["--add-dir", str(Path(d).expanduser().resolve())]
+            if system_guard:
+                prompt = f"{system_guard}\n\n{prompt}"
+
+        else:
+            print(f"[tri-run] Error: unsupported provider '{provider}'", file=sys.stderr)
+            return 2
+
+        if dry_run:
+            print(f"[tri-run] role: {role} | provider: {provider} | model: {model or '(cli default)'} | effort: {effort or '(cli default)'}")
+            print(f"[tri-run] cwd: {target}")
+            print(f"[tri-run] cmd: {shlex.join(cmd)}")
+            print("[tri-run] --- prompt ---")
+            print(prompt)
+            return 0
+
+        t0 = tc.now_monotonic()
+        proc = subprocess.run(cmd, cwd=target, input=prompt + "\n", text=True, capture_output=True)
+        duration = round(tc.now_monotonic() - t0, 2)
+
+        result_text: str | None = None
+        session_id: str | None = None
+        cost_usd: float | None = None
+        usage: dict[str, int] = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+
+        if provider == "codex":
+            session_id, usage = parse_codex_jsonl(proc.stdout)
+            if tmp_out and tmp_out.exists():
+                result_text = tmp_out.read_text(encoding="utf-8").strip()
+            if not result_text:
+                result_text = proc.stdout.strip()
+        elif provider == "claude":
+            result_text, session_id, cost_usd, usage = parse_claude_json(proc.stdout)
+        elif provider == "agy":
+            result_text, session_id, usage = parse_agy_json(proc.stdout)
+
+        rate_limited = proc.returncode != 0 and tc.detect_rate_limit(proc.stdout, proc.stderr)
+        tc.append_usage_record(
+            cfg,
+            {
+                "role": role,
+                "provider": provider,
+                "model": model or "(cli default)",
+                "effort": effort or "(cli default)",
+                "exit_code": proc.returncode,
+                "rate_limited": rate_limited,
+                "input_tokens": usage["input_tokens"],
+                "output_tokens": usage["output_tokens"],
+                "total_tokens": usage["total_tokens"],
+                "cost_usd": cost_usd,
+                "duration_s": duration,
+            },
+        )
+
+        if output_file and result_text:
+            Path(output_file).expanduser().write_text(result_text + "\n", encoding="utf-8")
+
+        if result_text:
+            print(result_text)
+        elif proc.stdout.strip():
+            print(proc.stdout.strip())
+
+        if proc.returncode != 0 and proc.stderr.strip():
+            print(f"\n[tri-run] stderr:", file=sys.stderr)
+            print(proc.stderr.strip(), file=sys.stderr)
+
+        print("\n---")
+        print(f"[tri-run] role: {role} | provider: {provider} | exit_code: {proc.returncode} | duration: {duration}s")
+        print(f"[tri-run] model: {model or '(cli default)'} | effort: {effort or '(cli default)'}")
+        if session_id:
+            print(f"[tri-run] session_id: {session_id}")
+        if usage["total_tokens"]:
+            print(f"[tri-run] tokens: in={usage['input_tokens']:,} out={usage['output_tokens']:,} total={usage['total_tokens']:,}")
+        if cost_usd is not None:
+            print(f"[tri-run] total_cost_usd: {cost_usd}")
+        if not read_only:
+            status = git_status_short(target)
+            if status is not None:
+                print(f"[tri-run] git_status:")
+                print(status if status else "(clean)")
+
+        if rate_limited:
+            print(
+                f"\n[tri-run] RATE LIMIT / QUOTA ERROR on {provider}/{model or 'default'}. "
+                "Pause and ask the user which fallback model/provider to switch this role to.",
+                file=sys.stderr,
+            )
+            return tc.EXIT_RATE_LIMITED
+
+        return proc.returncode
+    finally:
+        if tmp_out:
+            tmp_out.unlink(missing_ok=True)
+
+
+def main() -> int:
+    args = parse_args()
+
+    if args.role == "config":
+        cfg, sources = tc.load_config(
+            target_dir=Path(args.target) if args.target else None,
+            explicit_config=Path(args.config) if args.config else None,
+        )
+        if args.json:
+            print(json.dumps({"sources": sources, "config": cfg}, indent=2))
+        else:
+            print("Loaded config sources:")
+            for s in sources:
+                print(f"  - {s}")
+            print("\nRoles:")
+            for role in tc.VALID_ROLES:
+                rc = cfg.get("roles", {}).get(role, {})
+                extra = []
+                if role == "orchestrator":
+                    extra.append(f"can_edit_code={rc.get('can_edit_code', False)}")
+                if role == "reviewer":
+                    extra.append(f"default_rounds={rc.get('default_rounds', 1)}")
+                    extra.append(f"max_rounds={rc.get('max_rounds', 2)}")
+                    extra.append(f"banned={len(rc.get('banned_models', []))}")
+                if role == "ui_designer":
+                    extra.append(f"restricted={rc.get('restricted', True)}")
+                extra_str = f" ({', '.join(extra)})" if extra else ""
+                print(
+                    f"  {role:12s}: provider={rc.get('provider')} | "
+                    f"model={rc.get('model') or '(cli default)'} | "
+                    f"effort={rc.get('effort') or '(cli default)'}{extra_str}"
+                )
+            print(f"\nUsage gate: pause below {cfg.get('usage', {}).get('min_remaining_pct', 10)}% remaining")
+        return 0
+
+    target = Path(getattr(args, "target_dir", None) or getattr(args, "repo_dir", ".")).expanduser().resolve()
+    if not target.is_dir():
+        print(f"[tri-run] Error: directory does not exist: {target}", file=sys.stderr)
+        return 2
+
+    cfg, _ = tc.load_config(
+        target_dir=target,
+        explicit_config=Path(args.config) if args.config else None,
+    )
+    provider, model, effort, rc = resolve_role(cfg, args.role, args)
+
+    if args.role == "orchestrator":
+        if not args.task:
+            launch = {
+                "agy": ["agy", *(["--model", model] if model else []), *(["--effort", effort] if effort else [])],
+                "claude": ["claude", *(["--model", model] if model else []), *(["--effort", effort] if effort else [])],
+                "codex": ["codex", *(["-m", model] if model else [])],
+            }[provider]
+            print(f"[tri-run] orchestrator: provider={provider} | model={model or '(cli default)'} | can_edit_code={rc.get('can_edit_code', False)}")
+            print(f"[tri-run] interactive launch cmd: {shlex.join(launch)}")
+            return 0
+        rc_gate = run_preflight(cfg, "orchestrator", provider, model, args.skip_usage_check or args.dry_run)
+        if rc_gate != 0:
+            return rc_gate
+        return dispatch_cli(
+            cfg=cfg,
+            role="orchestrator",
+            provider=provider,
+            model=model,
+            effort=effort,
+            target=target,
+            prompt=args.task,
+            read_only=not bool(rc.get("can_edit_code", False)),
+            dry_run=args.dry_run,
+        )
+
+    if args.role == "worker":
+        raw_task = sys.stdin.read() if args.task == "-" else args.task
+        if not raw_task.strip():
+            print("[tri-run] Error: task prompt is empty.", file=sys.stderr)
+            return 2
+        rc_gate = run_preflight(cfg, "worker", provider, model, args.skip_usage_check or args.dry_run)
+        if rc_gate != 0:
+            return rc_gate
+        mode_note = "Mode: READ-ONLY (do not modify files).\n" if args.read_only else ""
+        prompt = raw_task.strip() if args.resume else f"{WORKER_PREAMBLE}{mode_note}\n[Task]\n{raw_task.strip()}"
+        return dispatch_cli(
+            cfg=cfg,
+            role="worker",
+            provider=provider,
+            model=model,
+            effort=effort,
+            target=target,
+            prompt=prompt,
+            read_only=args.read_only,
+            resume=args.resume,
+            worktree=args.worktree,
+            images=args.image,
+            ephemeral=args.ephemeral,
+            skip_git_repo_check=args.skip_git_repo_check,
+            output_file=args.output,
+            dry_run=args.dry_run,
+        )
+
+    if args.role == "reviewer":
+        max_rounds = int(rc.get("max_rounds", 2))
+        if args.round > max_rounds:
+            print(
+                f"[tri-run] Review round cap reached (round {args.round} > max {max_rounds}). "
+                "Stop looping and escalate remaining blockers to the user.",
+                file=sys.stderr,
+            )
+            return tc.EXIT_ROUND_CAP
+
+        banned_list = list(rc.get("banned_models", []))
+        if not args.allow_banned:
+            hit = tc.match_banned_model(model, banned_list)
+            if hit:
+                print(
+                    f"[tri-run] BLOCKED: model '{model}' matches banned reviewer pattern '{hit}'.\n"
+                    f"[tri-run] Choose a top-tier reviewer model (e.g. claude/fable, codex/gpt-6.2-astra, "
+                    f"agy/gemini-4-neon-high, agy/gemini-4-carbon-high) or pass --allow-banned to override.",
+                    file=sys.stderr,
+                )
+                return tc.EXIT_BANNED_MODEL
+
+        rc_gate = run_preflight(cfg, "reviewer", provider, model, args.skip_usage_check or args.dry_run)
+        if rc_gate != 0:
+            return rc_gate
+
+        changed = detect_changed_files(target, args.base, args.commit)
+        sensitive_hits = [f for f in changed if SENSITIVE_PATTERN.search(f)]
+        if not effort and sensitive_hits and not args.no_auto_sensitive:
+            effort = rc.get("auto_sensitive_effort") or "xhigh"
+
+        extra_block = f"\nAdditional focus:\n{args.extra.strip()}\n" if args.extra.strip() else ""
+        review_prompt = REVIEW_TEMPLATE.format(round_num=args.round, max_rounds=max_rounds, extra_block=extra_block)
+
+        codex_review_args = None
+        if provider == "codex":
+            codex_review_args = []
+            if args.base:
+                codex_review_args += ["--base", args.base]
+            elif args.commit:
+                codex_review_args += ["--commit", args.commit]
+            else:
+                codex_review_args.append("--uncommitted")
+            if args.title:
+                codex_review_args += ["--title", args.title]
+        else:
+            diff_text = collect_review_diff(target, args.base, args.commit)
+            file_list = "\n".join(f"- {f}" for f in changed) if changed else "(no changed files detected)"
+            review_prompt = (
+                f"{review_prompt}\n"
+                f"Changed files ({len(changed)}):\n{file_list}\n\n"
+                f"Git diff:\n```diff\n{diff_text}\n```"
+            )
+
+        return dispatch_cli(
+            cfg=cfg,
+            role="reviewer",
+            provider=provider,
+            model=model,
+            effort=effort,
+            target=target,
+            prompt=review_prompt,
+            read_only=True,
+            codex_review_args=codex_review_args,
+            output_file=args.output,
+            dry_run=args.dry_run,
+        )
+
+    if args.role == "ui_designer":
+        raw_task = sys.stdin.read() if args.task == "-" else args.task
+        if not raw_task.strip():
+            print("[tri-run] Error: task prompt is empty.", file=sys.stderr)
+            return 2
+        rc_gate = run_preflight(cfg, "ui_designer", provider, model, args.skip_usage_check or args.dry_run)
+        if rc_gate != 0:
+            return rc_gate
+        return dispatch_cli(
+            cfg=cfg,
+            role="ui_designer",
+            provider=provider,
+            model=model,
+            effort=effort,
+            target=target,
+            prompt=raw_task.strip(),
+            read_only=args.plan,
+            restricted_ui=bool(rc.get("restricted", True)),
+            system_guard=UI_SYSTEM_GUARD,
+            max_budget_usd=args.max_budget_usd,
+            resume=args.resume,
+            add_dirs=args.add_dir,
+            dry_run=args.dry_run,
+        )
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
