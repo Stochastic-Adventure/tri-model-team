@@ -41,6 +41,30 @@ git clone https://github.com/Stochastic-Adventure/tri-model-team.git \
 chmod +x ~/.gemini/config/skills/tri-model-team/scripts/*
 ```
 
+## Interactive CLI Configurator (`tri-config`)
+
+Install the short commands (`tri-config`, `tri-run`, `tri-usage`) onto your `PATH` (`~/.local/bin`):
+
+```bash
+~/.gemini/config/skills/tri-model-team/scripts/tri-config install-bins
+```
+
+Then run the interactive arrow-key TUI (like `npx skills`) from any terminal:
+
+```bash
+tri-config                # edit ~/.config/tri-model-team/team.toml (global)
+tri-config --scope repo   # edit <repo>/.agents/tri-model-team.toml (per-repo)
+```
+
+Or configure non-interactively (also used by `agy` chat via `ask_question`):
+
+```bash
+tri-config set --role worker --provider agy --model gemini-4-carbon-high --effort high
+tri-config set --role reviewer --provider codex --model gpt-6.2-astra --effort xhigh
+tri-config set-usage --min-pct 10
+tri-config show
+```
+
 ## Quick Examples
 
 ```bash

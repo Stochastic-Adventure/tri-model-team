@@ -1,0 +1,636 @@
+#!/usr/bin/env python3
+"""Interactive CLI UI (TUI) and non-interactive configurator for tri-model-team.
+
+Usage:
+  tri-config                         Launch interactive arrow-key TUI (like npx skills)
+  tri-config show [--target DIR]     Show resolved 4-role configuration
+  tri-config set --role R ...        Set provider/model/effort non-interactively (for agy chat)
+  tri-config set-usage ...           Update usage threshold / soft budgets
+  tri-config reset [--scope ...]     Remove override file to restore defaults
+  tri-config install-bins            Symlink tri-config, tri-run, tri-usage into ~/.local/bin
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tomllib
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import tri_common as tc
+
+# ANSI styling
+RESET = "\033[0m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+CYAN = "\033[36m"
+GREEN = "\033[32m"
+YELLOW = "\033[33m"
+RED = "\033[31m"
+GRAY = "\033[90m"
+
+PROVIDER_MODELS_FALLBACK: dict[str, list[tuple[str, str]]] = {
+    "agy": [
+        ("", "(cli default)"),
+        ("gemini-4-neon-high", "Gemini 4 Neon (High)"),
+        ("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"),
+        ("gemini-4-neon-medium", "Gemini 4 Neon (Medium)"),
+        ("gemini-4-carbon-high", "Gemini 4 Carbon (High)"),
+        ("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)"),
+        ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)"),
+        ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)"),
+        ("gemini-pro-orchestrator", "Orchestrator (Carbon)"),
+    ],
+    "codex": [
+        ("", "(cli default)"),
+        ("gpt-6.2-astra", "GPT 6.2 Astra (top-tier)"),
+        ("gpt-6.2-sol", "GPT 6.2 Sol"),
+        ("gpt-6.2-terra", "GPT 6.2 Terra"),
+        ("gpt-6.2-luna", "GPT 6.2 Luna"),
+    ],
+    "claude": [
+        ("", "(cli default)"),
+        ("fable", "Claude Fable (top-tier)"),
+        ("opus-5-5", "Claude Opus 5.5"),
+        ("sonnet", "Claude Sonnet"),
+        ("haiku", "Claude Haiku"),
+    ],
+}
+
+EFFORT_OPTIONS: list[tuple[str, str]] = [
+    ("", "(cli default)"),
+    ("low", "low — fast, minimal reasoning"),
+    ("medium", "medium — balanced"),
+    ("high", "high — deep reasoning"),
+    ("xhigh", "xhigh — maximum thoroughness"),
+    ("max", "max — highest available effort"),
+]
+
+
+def discover_agy_models() -> list[tuple[str, str]]:
+    try:
+        proc = subprocess.run(["agy", "models"], text=True, capture_output=True, timeout=6)
+        if proc.returncode == 0:
+            items: list[tuple[str, str]] = [("", "(cli default)")]
+            for line in proc.stdout.splitlines():
+                if "\t" in line:
+                    mid, label = line.split("\t", 1)
+                    mid, label = mid.strip(), label.strip()
+                    if mid:
+                        items.append((mid, label))
+            if len(items) > 1:
+                return items
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        pass
+    return list(PROVIDER_MODELS_FALLBACK["agy"])
+
+
+def get_scope_path(scope: str, target_dir: Path) -> Path:
+    if scope == "repo":
+        # Walk up to git root if present, else use target_dir directly
+        cur = target_dir.expanduser().resolve()
+        root = cur
+        for parent in (cur, *cur.parents):
+            if (parent / ".git").exists():
+                root = parent
+                break
+        return root / ".agents" / "tri-model-team.toml"
+    return tc.USER_CONFIG_PATH
+
+
+def load_toml_file(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    with path.open("rb") as fh:
+        return tomllib.load(fh)
+
+
+def _toml_val(v: Any) -> str:
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, int):
+        return str(v)
+    if isinstance(v, float):
+        return f"{v:g}" if v != int(v) else f"{v:.1f}"
+    if isinstance(v, str):
+        return json.dumps(v)
+    if isinstance(v, list):
+        if not v:
+            return "[]"
+        inner = ",\n".join(f"  {json.dumps(item)}" for item in v)
+        return f"[\n{inner},\n]"
+    return json.dumps(v)
+
+
+def dump_toml(data: dict[str, Any]) -> str:
+    """Serialize tri-model-team config dict to clean, readable TOML (stdlib only)."""
+    lines: list[str] = [
+        "# tri-model-team user/repo override (managed by tri-config)",
+        "",
+    ]
+
+    def write_table(prefix: str, tbl: dict[str, Any]) -> None:
+        scalars = {k: v for k, v in tbl.items() if not isinstance(v, dict)}
+        subtables = {k: v for k, v in tbl.items() if isinstance(v, dict)}
+        if prefix and scalars:
+            lines.append(f"[{prefix}]")
+            for k, v in scalars.items():
+                lines.append(f"{k} = {_toml_val(v)}")
+            lines.append("")
+        elif not prefix and scalars:
+            for k, v in scalars.items():
+                lines.append(f"{k} = {_toml_val(v)}")
+            lines.append("")
+        for k, sub in subtables.items():
+            sub_prefix = f"{prefix}.{k}" if prefix else k
+            write_table(sub_prefix, sub)
+
+    write_table("", data)
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def save_toml_file(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(dump_toml(data), encoding="utf-8")
+
+
+# --- Interactive TTY Arrow-Key Menu (Zero External Deps) ---
+
+
+def read_key() -> str:
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    try:
+        tty.setraw(fd)
+        ch = sys.stdin.read(1)
+        if ch == "\x1b":
+            nxt = sys.stdin.read(1)
+            if nxt == "[":
+                code = sys.stdin.read(1)
+                if code == "A":
+                    return "UP"
+                if code == "B":
+                    return "DOWN"
+                if code == "C":
+                    return "RIGHT"
+                if code == "D":
+                    return "LEFT"
+            return "ESC"
+        if ch in ("\r", "\n"):
+            return "ENTER"
+        if ch == "\x03":
+            raise KeyboardInterrupt
+        return ch
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+
+
+def select_menu(
+    title: str,
+    options: list[tuple[str, str, bool]],
+    initial_index: int = 0,
+    hint: str = "↑/↓ move · Enter select · q back",
+) -> str | None:
+    """Clack-style arrow-key selector.
+
+    options: list of (value, label, disabled)
+    Returns selected value or None on cancel.
+    """
+    idx = max(0, min(initial_index, len(options) - 1))
+    # Ensure initial cursor isn't on a disabled item if any enabled exists
+    if options[idx][2]:
+        for i, opt in enumerate(options):
+            if not opt[2]:
+                idx = i
+                break
+
+    def render(first: bool) -> int:
+        lines: list[str] = []
+        lines.append(f"{CYAN}◆{RESET}  {BOLD}{title}{RESET}")
+        for i, (_, label, disabled) in enumerate(options):
+            if i == idx:
+                marker = f"{RED}✕{RESET}" if disabled else f"{GREEN}●{RESET}"
+                text = f"{DIM}{RED}{label}{RESET}" if disabled else f"{BOLD}{CYAN}{label}{RESET}"
+            else:
+                marker = f"{GRAY}○{RESET}"
+                text = f"{DIM}{label}{RESET}" if disabled else label
+            lines.append(f"{GRAY}│{RESET}  {marker} {text}")
+        lines.append(f"{GRAY}└  {hint}{RESET}")
+        if not first:
+            sys.stdout.write(f"\033[{len(lines)}A\033[J")
+        sys.stdout.write("\n".join(lines) + "\n")
+        sys.stdout.flush()
+        return len(lines)
+
+    n_lines = render(first=True)
+    while True:
+        key = read_key()
+        if key in ("UP", "k"):
+            idx = (idx - 1) % len(options)
+            n_lines = render(first=False)
+        elif key in ("DOWN", "j"):
+            idx = (idx + 1) % len(options)
+            n_lines = render(first=False)
+        elif key == "ENTER":
+            val, label, disabled = options[idx]
+            if disabled:
+                continue
+            sys.stdout.write(f"\033[{n_lines}A\033[J")
+            sys.stdout.write(f"{GREEN}◇{RESET}  {BOLD}{title}{RESET} {DIM}→{RESET} {CYAN}{label}{RESET}\n")
+            sys.stdout.flush()
+            return val
+        elif key in ("ESC", "q"):
+            sys.stdout.write(f"\033[{n_lines}A\033[J")
+            sys.stdout.flush()
+            return None
+
+
+def prompt_text(title: str, default: str = "") -> str | None:
+    suffix = f" [{default}]" if default else ""
+    try:
+        val = input(f"{CYAN}◆{RESET}  {BOLD}{title}{RESET}{DIM}{suffix}{RESET}: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    return val if val else default
+
+
+def run_tui(target_dir: Path, initial_scope: str) -> int:
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        print(
+            "[tri-config] Interactive TUI requires a TTY.\n"
+            "[tri-config] Use `tri-config set --role <role> --provider <p> --model <m> --effort <e>` "
+            "or run `tri-config` directly in your terminal.",
+            file=sys.stderr,
+        )
+        return 2
+
+    scope = initial_scope
+    scope_path = get_scope_path(scope, target_dir)
+    merged_cfg, _ = tc.load_config(target_dir=target_dir)
+    override_data = load_toml_file(scope_path)
+    dirty = False
+    agy_models_cache: list[tuple[str, str]] | None = None
+
+    print(f"\n{BOLD}{CYAN}┌  tri-model-team configurator{RESET}")
+    print(f"{GRAY}│  Target file: {scope_path} ({scope}){RESET}\n")
+
+    try:
+        while True:
+            eff_cfg = tc.deep_merge(merged_cfg, override_data)
+            roles = eff_cfg.get("roles", {})
+            usage = eff_cfg.get("usage", {})
+
+            def fmt_role(rname: str) -> str:
+                r = roles.get(rname, {})
+                prov = r.get("provider", "?")
+                mod = r.get("model") or "(default)"
+                eff = r.get("effort") or "(default)"
+                extra = ""
+                if rname == "orchestrator":
+                    extra = f" · edit={r.get('can_edit_code', False)}"
+                elif rname == "reviewer":
+                    extra = f" · rounds={r.get('default_rounds', 1)}/{r.get('max_rounds', 2)}"
+                elif rname == "ui_designer":
+                    extra = f" · restricted={r.get('restricted', True)}"
+                return f"{rname:12s}  {prov:6s} | model={mod} | effort={eff}{extra}"
+
+            menu_opts: list[tuple[str, str, bool]] = [
+                ("orchestrator", fmt_role("orchestrator"), False),
+                ("worker", fmt_role("worker"), False),
+                ("reviewer", fmt_role("reviewer"), False),
+                ("ui_designer", fmt_role("ui_designer"), False),
+                ("usage", f"usage gate    pause below {usage.get('min_remaining_pct', 10)}% remaining", False),
+                ("scope", f"target scope  {scope} ({scope_path})", False),
+                ("save", f"Save & exit{' *unsaved changes*' if dirty else ''}", False),
+                ("quit", "Quit without saving", False),
+            ]
+
+            choice = select_menu("Configure tri-model-team", menu_opts)
+            if choice is None or choice == "quit":
+                print(f"{GRAY}└  Cancelled (no changes written).{RESET}")
+                return 0
+
+            if choice == "save":
+                save_toml_file(scope_path, override_data)
+                print(f"{GREEN}└  Saved configuration to {scope_path}{RESET}")
+                return 0
+
+            if choice == "scope":
+                new_scope = select_menu(
+                    "Select config scope",
+                    [
+                        ("global", f"global ({tc.USER_CONFIG_PATH})", False),
+                        ("repo", f"repo   ({get_scope_path('repo', target_dir)})", False),
+                    ],
+                    initial_index=0 if scope == "global" else 1,
+                )
+                if new_scope and new_scope != scope:
+                    scope = new_scope
+                    scope_path = get_scope_path(scope, target_dir)
+                    override_data = load_toml_file(scope_path)
+                    dirty = False
+                continue
+
+            if choice == "usage":
+                cur_pct = str(usage.get("min_remaining_pct", 10))
+                val = prompt_text("Minimum remaining % before pausing (0-100)", default=cur_pct)
+                if val is not None:
+                    try:
+                        pct = float(val)
+                        override_data.setdefault("usage", {})["min_remaining_pct"] = int(pct) if pct.is_integer() else pct
+                        dirty = True
+                    except ValueError:
+                        print(f"{RED}│  Invalid number: {val}{RESET}")
+                continue
+
+            # Editing one of the 4 roles
+            role = choice
+            rc = roles.get(role, {})
+            cur_prov = rc.get("provider", "agy")
+            prov_opts = [
+                ("agy", "agy    — Antigravity (Gemini 4 Neon / Carbon / Hydrogen)", False),
+                ("codex", "codex  — Codex CLI (GPT 6.2 Astra / etc.)", False),
+                ("claude", "claude — Claude Code CLI (Fable / etc.)", False),
+            ]
+            prov_idx = next((i for i, o in enumerate(prov_opts) if o[0] == cur_prov), 0)
+            new_prov = select_menu(f"{role} · Provider", prov_opts, initial_index=prov_idx)
+            if new_prov is None:
+                continue
+
+            # Model selection
+            if new_prov == "agy":
+                if agy_models_cache is None:
+                    agy_models_cache = discover_agy_models()
+                raw_models = agy_models_cache
+            else:
+                raw_models = PROVIDER_MODELS_FALLBACK[new_prov]
+
+            banned = list(rc.get("banned_models", [])) if role == "reviewer" else []
+            cur_model = rc.get("model", "")
+            model_opts: list[tuple[str, str, bool]] = []
+            for mid, label in raw_models:
+                hit = tc.match_banned_model(mid, banned) if (role == "reviewer" and mid) else None
+                if hit:
+                    model_opts.append((mid, f"{label} [BANNED: '{hit}']", True))
+                else:
+                    disp = f"{mid} — {label}" if mid else label
+                    model_opts.append((mid, disp, False))
+            model_opts.append(("__custom__", "Custom model name...", False))
+
+            mod_idx = next((i for i, o in enumerate(model_opts) if o[0] == cur_model), 0)
+            new_model = select_menu(f"{role} · Model ({new_prov})", model_opts, initial_index=mod_idx)
+            if new_model is None:
+                continue
+            if new_model == "__custom__":
+                entered = prompt_text(f"Enter custom {new_prov} model ID", default=cur_model)
+                if entered is None:
+                    continue
+                if role == "reviewer":
+                    hit = tc.match_banned_model(entered, banned)
+                    if hit:
+                        print(f"{RED}│  Blocked: '{entered}' matches banned reviewer pattern '{hit}'.{RESET}")
+                        continue
+                new_model = entered
+
+            # Effort selection
+            cur_effort = rc.get("effort", "")
+            eff_opts = [(val, lbl, False) for val, lbl in EFFORT_OPTIONS]
+            eff_idx = next((i for i, o in enumerate(eff_opts) if o[0] == cur_effort), 0)
+            new_effort = select_menu(f"{role} · Reasoning Effort", eff_opts, initial_index=eff_idx)
+            if new_effort is None:
+                continue
+
+            role_ov = override_data.setdefault("roles", {}).setdefault(role, {})
+            role_ov["provider"] = new_prov
+            role_ov["model"] = new_model
+            role_ov["effort"] = new_effort
+
+            # Role-specific toggle
+            if role == "orchestrator":
+                cur_edit = bool(rc.get("can_edit_code", False))
+                ans = select_menu(
+                    "orchestrator · Allow orchestrator to edit code directly?",
+                    [
+                        ("false", "false (Recommended — strict delegation to worker)", False),
+                        ("true", "true  — allow orchestrator to edit code", False),
+                    ],
+                    initial_index=1 if cur_edit else 0,
+                )
+                if ans is not None:
+                    role_ov["can_edit_code"] = ans == "true"
+            elif role == "reviewer":
+                cur_rounds = int(rc.get("default_rounds", 1))
+                ans = select_menu(
+                    "reviewer · Default review rounds",
+                    [
+                        ("1", "1 round (Recommended — round 2 only on BLOCKERs or request)", False),
+                        ("2", "2 rounds max", False),
+                    ],
+                    initial_index=1 if cur_rounds == 2 else 0,
+                )
+                if ans is not None:
+                    role_ov["default_rounds"] = int(ans)
+            elif role == "ui_designer" and new_prov == "claude":
+                cur_rest = bool(rc.get("restricted", True))
+                ans = select_menu(
+                    "ui_designer · Enforce Claude --restricted mode?",
+                    [
+                        ("true", "true (Recommended — UI files only, no Bash/shell)", False),
+                        ("false", "false — unrestricted", False),
+                    ],
+                    initial_index=0 if cur_rest else 1,
+                )
+                if ans is not None:
+                    role_ov["restricted"] = ans == "true"
+
+            dirty = True
+    except KeyboardInterrupt:
+        print(f"\n{GRAY}└  Cancelled.{RESET}")
+        return 130
+
+
+# --- Non-Interactive CLI Subcommands ---
+
+
+def parse_bool(val: str) -> bool:
+    v = val.strip().lower()
+    if v in ("true", "1", "yes", "on"):
+        return True
+    if v in ("false", "0", "no", "off"):
+        return False
+    raise argparse.ArgumentTypeError(f"Invalid boolean: {val}")
+
+
+def parse_args() -> argparse.Namespace:
+    p = argparse.ArgumentParser(
+        prog="tri-config",
+        description="Interactive TUI and CLI configurator for tri-model-team.",
+    )
+    p.add_argument("--scope", choices=("global", "repo"), default="global", help="Config file scope for TUI.")
+    p.add_argument("--target", default=".", help="Repo directory for repo-scoped config.")
+
+    sub = p.add_subparsers(dest="cmd")
+
+    s_show = sub.add_parser("show", help="Show resolved 4-role configuration.")
+    s_show.add_argument("--target", default=".", help="Repo directory.")
+    s_show.add_argument("--json", action="store_true", help="Emit JSON.")
+
+    s_set = sub.add_parser("set", help="Update a role's provider, model, and/or effort non-interactively.")
+    s_set.add_argument("--role", required=True, choices=tc.VALID_ROLES)
+    s_set.add_argument("--provider", choices=tc.VALID_PROVIDERS)
+    s_set.add_argument("--model", help="Model ID/alias (use 'default' or '' to inherit CLI default).")
+    s_set.add_argument(
+        "--effort",
+        choices=("", "default", *tc.VALID_EFFORTS),
+        help="Reasoning effort (default|low|medium|high|xhigh|max).",
+    )
+    s_set.add_argument("--can-edit-code", type=parse_bool, help="For orchestrator: allow editing code directly.")
+    s_set.add_argument("--default-rounds", type=int, choices=(1, 2), help="For reviewer: default review rounds.")
+    s_set.add_argument("--restricted", type=parse_bool, help="For ui_designer: enforce --restricted mode.")
+    s_set.add_argument("--allow-banned", action="store_true", help="Allow saving a banned reviewer model.")
+    s_set.add_argument("--scope", choices=("global", "repo"), default="global")
+    s_set.add_argument("--target", default=".")
+
+    s_usage = sub.add_parser("set-usage", help="Update usage threshold or soft budgets.")
+    s_usage.add_argument("--min-pct", type=float, help="Pause threshold %% remaining (0-100).")
+    s_usage.add_argument("--codex-tokens-5h", type=int)
+    s_usage.add_argument("--codex-tokens-weekly", type=int)
+    s_usage.add_argument("--claude-usd-5h", type=float)
+    s_usage.add_argument("--claude-usd-weekly", type=float)
+    s_usage.add_argument("--scope", choices=("global", "repo"), default="global")
+    s_usage.add_argument("--target", default=".")
+
+    s_reset = sub.add_parser("reset", help="Delete the override file to restore skill defaults.")
+    s_reset.add_argument("--scope", choices=("global", "repo"), default="global")
+    s_reset.add_argument("--target", default=".")
+
+    s_bins = sub.add_parser("install-bins", help="Symlink tri-config, tri-run, tri-usage into ~/.local/bin.")
+    s_bins.add_argument("--bin-dir", default="~/.local/bin", help="Target directory on PATH.")
+
+    return p.parse_args()
+
+
+def main() -> int:
+    args = parse_args()
+
+    if args.cmd is None:
+        return run_tui(Path(args.target), args.scope)
+
+    if args.cmd == "show":
+        cfg, sources = tc.load_config(target_dir=Path(args.target))
+        if args.json:
+            print(json.dumps({"sources": sources, "config": cfg}, indent=2))
+            return 0
+        print("Loaded config sources:")
+        for s in sources:
+            print(f"  - {s}")
+        print("\nRoles:")
+        for role in tc.VALID_ROLES:
+            rc = cfg.get("roles", {}).get(role, {})
+            print(
+                f"  {role:12s}: provider={rc.get('provider')} | "
+                f"model={rc.get('model') or '(cli default)'} | "
+                f"effort={rc.get('effort') or '(cli default)'}"
+            )
+        print(f"\nUsage gate: pause below {cfg.get('usage', {}).get('min_remaining_pct', 10)}% remaining")
+        return 0
+
+    if args.cmd == "set":
+        target = Path(args.target)
+        scope_path = get_scope_path(args.scope, target)
+        merged_cfg, _ = tc.load_config(target_dir=target)
+        override_data = load_toml_file(scope_path)
+        role_ov = override_data.setdefault("roles", {}).setdefault(args.role, {})
+
+        new_model = None
+        if args.model is not None:
+            new_model = "" if args.model.strip().lower() == "default" else args.model.strip()
+
+        if args.role == "reviewer" and new_model and not args.allow_banned:
+            banned = list(merged_cfg.get("roles", {}).get("reviewer", {}).get("banned_models", []))
+            hit = tc.match_banned_model(new_model, banned)
+            if hit:
+                print(
+                    f"[tri-config] BLOCKED: model '{new_model}' matches banned reviewer pattern '{hit}'. "
+                    "Pass --allow-banned to override.",
+                    file=sys.stderr,
+                )
+                return tc.EXIT_BANNED_MODEL
+
+        if args.provider is not None:
+            role_ov["provider"] = args.provider
+        if new_model is not None:
+            role_ov["model"] = new_model
+        if args.effort is not None:
+            role_ov["effort"] = "" if args.effort == "default" else args.effort
+        if args.can_edit_code is not None:
+            role_ov["can_edit_code"] = args.can_edit_code
+        if args.default_rounds is not None:
+            role_ov["default_rounds"] = args.default_rounds
+        if args.restricted is not None:
+            role_ov["restricted"] = args.restricted
+
+        save_toml_file(scope_path, override_data)
+        updated_cfg, _ = tc.load_config(target_dir=target)
+        rc = updated_cfg["roles"][args.role]
+        print(
+            f"[tri-config] Saved {args.role} -> provider={rc.get('provider')} | "
+            f"model={rc.get('model') or '(cli default)'} | effort={rc.get('effort') or '(cli default)'} "
+            f"({scope_path})"
+        )
+        return 0
+
+    if args.cmd == "set-usage":
+        target = Path(args.target)
+        scope_path = get_scope_path(args.scope, target)
+        override_data = load_toml_file(scope_path)
+        u = override_data.setdefault("usage", {})
+        if args.min_pct is not None:
+            u["min_remaining_pct"] = int(args.min_pct) if args.min_pct.is_integer() else args.min_pct
+        if args.codex_tokens_5h is not None:
+            u.setdefault("soft_budgets", {}).setdefault("codex", {})["tokens_5h"] = args.codex_tokens_5h
+        if args.codex_tokens_weekly is not None:
+            u.setdefault("soft_budgets", {}).setdefault("codex", {})["tokens_weekly"] = args.codex_tokens_weekly
+        if args.claude_usd_5h is not None:
+            u.setdefault("soft_budgets", {}).setdefault("claude", {})["usd_5h"] = args.claude_usd_5h
+        if args.claude_usd_weekly is not None:
+            u.setdefault("soft_budgets", {}).setdefault("claude", {})["usd_weekly"] = args.claude_usd_weekly
+        save_toml_file(scope_path, override_data)
+        print(f"[tri-config] Updated usage settings in {scope_path}")
+        return 0
+
+    if args.cmd == "reset":
+        scope_path = get_scope_path(args.scope, Path(args.target))
+        if scope_path.is_file():
+            scope_path.unlink()
+            print(f"[tri-config] Removed {scope_path} (reverted to defaults).")
+        else:
+            print(f"[tri-config] No override file at {scope_path}.")
+        return 0
+
+    if args.cmd == "install-bins":
+        bin_dir = Path(args.bin_dir).expanduser().resolve()
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        scripts_dir = Path(__file__).resolve().parent
+        for name in ("tri-config", "tri-run", "tri-usage"):
+            src = scripts_dir / name
+            dst = bin_dir / name
+            if dst.is_symlink() or dst.exists():
+                dst.unlink()
+            dst.symlink_to(src)
+            print(f"[tri-config] Linked {dst} -> {src}")
+        return 0
+
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
