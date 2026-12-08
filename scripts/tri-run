@@ -210,8 +210,13 @@ def add_common_flags(p: argparse.ArgumentParser) -> None:
     p.add_argument("--dry-run", action="store_true", help="Print resolved command and prompt without executing.")
 
 
-def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(prog="tri-run", description="Unified 4-role dispatcher for tri-model-team.")
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    builtin_cmds = {"config", "orchestrator", "worker", "reviewer", "ui_designer", "role", "-h", "--help"}
+    if raw_argv and not raw_argv[0].startswith("-") and raw_argv[0] not in builtin_cmds:
+        raw_argv = ["role", *raw_argv]
+
+    p = argparse.ArgumentParser(prog="tri-run", description="Unified multi-role dispatcher for tri-model-team.")
     sub = p.add_subparsers(dest="role", required=True)
 
     # config
@@ -264,7 +269,23 @@ def parse_args() -> argparse.Namespace:
     su.add_argument("--resume", metavar="SESSION_ID", help="Resume previous UI session.")
     su.add_argument("--add-dir", action="append", default=[], help="Extra readable directory.")
 
-    return p.parse_args()
+    # custom role
+    sx = sub.add_parser("role", help="Dispatch a task to any custom role configured in team.toml.")
+    add_common_flags(sx)
+    sx.add_argument("role_name", help="Custom role name configured under [roles.<name>].")
+    sx.add_argument("target_dir", help="Repository or workspace directory.")
+    sx.add_argument("task", help="Task prompt (use '-' for stdin).")
+    mode_grp = sx.add_mutually_exclusive_group()
+    mode_grp.add_argument("--read-only", action="store_true", help="Force read-only mode.")
+    mode_grp.add_argument("--write", action="store_true", help="Force write mode.")
+    sx.add_argument("--allow-banned", action="store_true", help="Override role banned_models check.")
+    sx.add_argument("--resume", metavar="SESSION_ID", help="Resume a previous session ID.")
+    sx.add_argument("--worktree", action="store_true", help="Use managed git worktree (codex only).")
+    sx.add_argument("--max-budget-usd", help="Optional USD cap (claude only).")
+    sx.add_argument("--add-dir", action="append", default=[], help="Extra readable directory.")
+    sx.add_argument("-o", "--output", help="Save final output to file.")
+
+    return p.parse_args(raw_argv)
 
 
 def resolve_role(cfg: dict[str, Any], role: str, args: argparse.Namespace) -> tuple[str, str | None, str | None, dict[str, Any]]:
@@ -480,20 +501,26 @@ def main() -> int:
             for s in sources:
                 print(f"  - {s}")
             print("\nRoles:")
-            for role in tc.VALID_ROLES:
+            for role in tc.get_all_roles(cfg):
                 rc = cfg.get("roles", {}).get(role, {})
                 extra = []
                 if role == "orchestrator":
                     extra.append(f"can_edit_code={rc.get('can_edit_code', False)}")
-                if role == "reviewer":
+                elif role == "reviewer":
                     extra.append(f"default_rounds={rc.get('default_rounds', 1)}")
                     extra.append(f"max_rounds={rc.get('max_rounds', 2)}")
                     extra.append(f"banned={len(rc.get('banned_models', []))}")
-                if role == "ui_designer":
+                elif role == "ui_designer":
                     extra.append(f"restricted={rc.get('restricted', True)}")
+                elif role not in tc.BUILTIN_ROLES:
+                    extra.append(f"custom, mode={rc.get('mode', 'write')}")
+                    if rc.get("banned_models"):
+                        extra.append(f"banned={len(rc['banned_models'])}")
+                    if rc.get("description"):
+                        extra.append(rc["description"])
                 extra_str = f" ({', '.join(extra)})" if extra else ""
                 print(
-                    f"  {role:12s}: provider={rc.get('provider')} | "
+                    f"  {role:16s}: provider={rc.get('provider')} | "
                     f"model={rc.get('model') or '(cli default)'} | "
                     f"effort={rc.get('effort') or '(cli default)'}{extra_str}"
                 )
@@ -509,7 +536,17 @@ def main() -> int:
         target_dir=target,
         explicit_config=Path(args.config) if args.config else None,
     )
-    provider, model, effort, rc = resolve_role(cfg, args.role, args)
+    effective_role = args.role_name if args.role == "role" else args.role
+    if args.role == "role" and effective_role not in cfg.get("roles", {}):
+        known = ", ".join(tc.get_all_roles(cfg))
+        print(
+            f"[tri-run] Error: unknown role '{effective_role}'. Configured roles: {known}\n"
+            f"[tri-run] Add it first with: tri-config add --role {effective_role} --provider <agy|codex|claude> ...",
+            file=sys.stderr,
+        )
+        return 2
+
+    provider, model, effort, rc = resolve_role(cfg, effective_role, args)
 
     if args.role == "orchestrator":
         if not args.task:
@@ -654,6 +691,67 @@ def main() -> int:
             max_budget_usd=args.max_budget_usd,
             resume=args.resume,
             add_dirs=args.add_dir,
+            dry_run=args.dry_run,
+        )
+
+    if args.role == "role":
+        raw_task = sys.stdin.read() if args.task == "-" else args.task
+        if not raw_task.strip():
+            print("[tri-run] Error: task prompt is empty.", file=sys.stderr)
+            return 2
+
+        banned_list = list(rc.get("banned_models", []))
+        if banned_list and not args.allow_banned:
+            hit = tc.match_banned_model(model, banned_list)
+            if hit:
+                print(
+                    f"[tri-run] BLOCKED: model '{model}' matches banned pattern '{hit}' for role '{effective_role}'. "
+                    "Pass --allow-banned to override.",
+                    file=sys.stderr,
+                )
+                return tc.EXIT_BANNED_MODEL
+
+        rc_gate = run_preflight(cfg, effective_role, provider, model, args.skip_usage_check or args.dry_run)
+        if rc_gate != 0:
+            return rc_gate
+
+        role_mode = rc.get("mode", "write")
+        if args.read_only:
+            read_only = True
+            restricted_ui = False
+        elif args.write:
+            read_only = False
+            restricted_ui = False
+        else:
+            read_only = role_mode == "read-only"
+            restricted_ui = role_mode == "restricted"
+
+        sys_prompt = (rc.get("system_prompt") or "").strip() or None
+        mode_note = "Mode: READ-ONLY (do not modify files).\n" if read_only else ""
+        if args.resume:
+            prompt = raw_task.strip()
+        else:
+            role_hdr = f"[Role: {effective_role}]"
+            if rc.get("description"):
+                role_hdr += f" {rc['description']}"
+            prompt = f"{role_hdr}\n{WORKER_PREAMBLE}{mode_note}\n[Task]\n{raw_task.strip()}"
+
+        return dispatch_cli(
+            cfg=cfg,
+            role=effective_role,
+            provider=provider,
+            model=model,
+            effort=effort,
+            target=target,
+            prompt=prompt,
+            read_only=read_only,
+            restricted_ui=restricted_ui,
+            system_guard=sys_prompt,
+            resume=args.resume,
+            worktree=args.worktree,
+            max_budget_usd=args.max_budget_usd,
+            add_dirs=args.add_dir,
+            output_file=args.output,
             dry_run=args.dry_run,
         )
 

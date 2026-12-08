@@ -19,8 +19,32 @@ DEFAULT_CONFIG_PATH = SKILL_DIR / "team.toml"
 USER_CONFIG_PATH = Path.home() / ".config" / "tri-model-team" / "team.toml"
 
 VALID_PROVIDERS = ("agy", "codex", "claude")
-VALID_ROLES = ("orchestrator", "worker", "reviewer", "ui_designer")
+BUILTIN_ROLES = ("orchestrator", "worker", "reviewer", "ui_designer")
+VALID_ROLES = BUILTIN_ROLES  # backwards-compatible alias
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+VALID_MODES = ("write", "read-only", "restricted")
+
+RESERVED_ROLE_NAMES = frozenset(
+    {
+        "config",
+        "role",
+        "show",
+        "set",
+        "set-usage",
+        "add",
+        "remove",
+        "reset",
+        "install-bins",
+        "status",
+        "check",
+        "usage",
+        "scope",
+        "save",
+        "quit",
+        "all",
+    }
+)
+ROLE_NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{1,31}$")
 
 EXIT_LOW_QUOTA = 10
 EXIT_RATE_LIMITED = 11
@@ -81,11 +105,13 @@ def load_config(
             cfg = deep_merge(cfg, data)
             sources.append(str(path))
 
-    # Apply environment variable overrides: TRI_<ROLE>_PROVIDER / MODEL / EFFORT
+    # Apply environment variable overrides for all configured roles (built-in + custom):
+    # TRI_<ROLE_UPPER>_PROVIDER / MODEL / EFFORT
     roles = cfg.setdefault("roles", {})
-    for role in VALID_ROLES:
+    for role in get_all_roles(cfg):
         role_cfg = roles.setdefault(role, {})
-        prefix = f"TRI_{role.upper()}_"
+        env_role = role.upper().replace("-", "_")
+        prefix = f"TRI_{env_role}_"
         for field in ("provider", "model", "effort"):
             val = os.environ.get(prefix + field.upper())
             if val is not None and val.strip() != "":
@@ -99,6 +125,30 @@ def load_config(
             pass
 
     return cfg, sources
+
+
+def get_all_roles(cfg: dict[str, Any]) -> list[str]:
+    """Return all configured role names: built-in roles first, then custom roles in order."""
+    roles = cfg.get("roles", {})
+    ordered = [r for r in BUILTIN_ROLES if r in roles]
+    for r in BUILTIN_ROLES:
+        if r not in ordered:
+            ordered.append(r)
+    for r in roles:
+        if r not in ordered:
+            ordered.append(r)
+    return ordered
+
+
+def validate_custom_role_name(name: str) -> str | None:
+    """Return an error message if `name` is not a valid new custom role name, else None."""
+    if not name or not ROLE_NAME_RE.match(name):
+        return "Role name must be 2–32 chars, lowercase, start with a letter, and use only a-z, 0-9, _, -."
+    if name in BUILTIN_ROLES:
+        return f"'{name}' is a built-in role. Use `tri-config set --role {name}` to edit it."
+    if name in RESERVED_ROLE_NAMES:
+        return f"'{name}' is a reserved CLI command name."
+    return None
 
 
 def match_banned_model(model: str | None, banned_models: list[str]) -> str | None:
