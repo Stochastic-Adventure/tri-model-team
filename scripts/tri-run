@@ -383,10 +383,13 @@ def dispatch_cli(
 
         elif provider == "agy":
             mode = "plan" if read_only else "accept-edits"
-            cmd = ["agy", "-p", "--mode", mode, "--output-format", "json", "--sandbox"]
+            cmd = ["agy", "--mode", mode, "--output-format", "json", "--sandbox"]
             if model:
                 cmd += ["--model", model]
-            if effort:
+            # agy model IDs like gemini-4-carbon-high already encode effort; passing a
+            # conflicting --effort flag (e.g. inherited from another provider) causes agy to error.
+            model_has_effort = bool(model and re.search(r"-(low|medium|high|xhigh|max)$", model.lower()))
+            if effort and not model_has_effort:
                 cmd += ["--effort", effort]
             if resume:
                 cmd += ["--resume", resume]
@@ -394,21 +397,24 @@ def dispatch_cli(
                 cmd += ["--add-dir", str(Path(d).expanduser().resolve())]
             if system_guard:
                 prompt = f"{system_guard}\n\n{prompt}"
+            cmd += ["-p", prompt]
 
         else:
             print(f"[tri-run] Error: unsupported provider '{provider}'", file=sys.stderr)
             return 2
 
         if dry_run:
+            display_cmd = cmd[:-1] + ["<prompt>"] if provider == "agy" else cmd
             print(f"[tri-run] role: {role} | provider: {provider} | model: {model or '(cli default)'} | effort: {effort or '(cli default)'}")
             print(f"[tri-run] cwd: {target}")
-            print(f"[tri-run] cmd: {shlex.join(cmd)}")
+            print(f"[tri-run] cmd: {shlex.join(display_cmd)}")
             print("[tri-run] --- prompt ---")
             print(prompt)
             return 0
 
         t0 = tc.now_monotonic()
-        proc = subprocess.run(cmd, cwd=target, input=prompt + "\n", text=True, capture_output=True)
+        stdin_payload = None if provider == "agy" else (prompt + "\n")
+        proc = subprocess.run(cmd, cwd=target, input=stdin_payload, text=True, capture_output=True)
         duration = round(tc.now_monotonic() - t0, 2)
 
         result_text: str | None = None
