@@ -28,7 +28,7 @@ def parse_args() -> argparse.Namespace:
         sp = sub.add_parser(name)
         sp.add_argument("--target", default=".", help="Optional repo dir for per-repo team.toml lookup.")
         sp.add_argument("--config", help="Optional explicit team.toml path.")
-        sp.add_argument("--role", choices=tc.VALID_ROLES, help="Check a specific configured role.")
+        sp.add_argument("--role", help="Check a specific configured role (built-in or custom).")
         sp.add_argument("--provider", choices=tc.VALID_PROVIDERS, help="Override provider to check.")
         sp.add_argument("--model", help="Override model to check.")
         sp.add_argument("--min-pct", type=float, help="Override minimum remaining %% threshold.")
@@ -62,11 +62,12 @@ def print_status_text(cfg: dict, live: dict, ledger: dict) -> None:
         )
 
     print("\n[Active Role Assignments]")
-    for role in tc.VALID_ROLES:
+    for role in tc.get_all_roles(cfg):
         r = cfg.get("roles", {}).get(role, {})
+        tag = "" if role in tc.BUILTIN_ROLES else f" [custom:{r.get('mode', 'write')}]"
         print(
-            f"  {role:12s}: provider={r.get('provider')} | "
-            f"model={r.get('model') or '(cli default)'} | effort={r.get('effort') or '(cli default)'}"
+            f"  {role:16s}: provider={r.get('provider')} | "
+            f"model={r.get('model') or '(cli default)'} | effort={r.get('effort') or '(cli default)'}{tag}"
         )
 
 
@@ -90,10 +91,14 @@ def main() -> int:
     if args.provider:
         targets.append((args.role or "custom", args.provider, args.model))
     elif args.role:
+        all_roles = tc.get_all_roles(cfg)
+        if args.role not in all_roles:
+            print(f"[tri-usage] Error: unknown role '{args.role}'. Configured roles: {', '.join(all_roles)}", file=sys.stderr)
+            return 2
         rc = cfg.get("roles", {}).get(args.role, {})
         targets.append((args.role, rc.get("provider", "agy"), args.model or rc.get("model") or None))
     else:
-        for role in tc.VALID_ROLES:
+        for role in tc.get_all_roles(cfg):
             rc = cfg.get("roles", {}).get(role, {})
             targets.append((role, rc.get("provider", "agy"), rc.get("model") or None))
 

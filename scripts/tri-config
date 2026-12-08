@@ -3,8 +3,10 @@
 
 Usage:
   tri-config                         Launch interactive arrow-key TUI (like npx skills)
-  tri-config show [--target DIR]     Show resolved 4-role configuration
-  tri-config set --role R ...        Set provider/model/effort non-interactively (for agy chat)
+  tri-config show [--target DIR]     Show resolved multi-role configuration
+  tri-config add --role NAME ...     Add a new custom role (e.g. security_auditor, docs_writer)
+  tri-config remove --role NAME      Remove a custom role (built-in roles are protected)
+  tri-config set --role R ...        Set provider/model/effort on any role non-interactively
   tri-config set-usage ...           Update usage threshold / soft budgets
   tri-config reset [--scope ...]     Remove override file to restore defaults
   tri-config install-bins            Symlink tri-config, tri-run, tri-usage into ~/.local/bin
@@ -300,18 +302,24 @@ def run_tui(target_dir: Path, initial_scope: str) -> int:
                     extra = f" · rounds={r.get('default_rounds', 1)}/{r.get('max_rounds', 2)}"
                 elif rname == "ui_designer":
                     extra = f" · restricted={r.get('restricted', True)}"
-                return f"{rname:12s}  {prov:6s} | model={mod} | effort={eff}{extra}"
+                elif rname not in tc.BUILTIN_ROLES:
+                    extra = f" · custom/{r.get('mode', 'write')}"
+                return f"{rname:16s}  {prov:6s} | model={mod} | effort={eff}{extra}"
 
-            menu_opts: list[tuple[str, str, bool]] = [
-                ("orchestrator", fmt_role("orchestrator"), False),
-                ("worker", fmt_role("worker"), False),
-                ("reviewer", fmt_role("reviewer"), False),
-                ("ui_designer", fmt_role("ui_designer"), False),
-                ("usage", f"usage gate    pause below {usage.get('min_remaining_pct', 10)}% remaining", False),
-                ("scope", f"target scope  {scope} ({scope_path})", False),
-                ("save", f"Save & exit{' *unsaved changes*' if dirty else ''}", False),
-                ("quit", "Quit without saving", False),
-            ]
+            all_roles = tc.get_all_roles(eff_cfg)
+            custom_roles = [r for r in all_roles if r not in tc.BUILTIN_ROLES]
+            menu_opts: list[tuple[str, str, bool]] = [(r, fmt_role(r), False) for r in all_roles]
+            menu_opts.append(("__add_role__", "+ Add new custom role", False))
+            if custom_roles:
+                menu_opts.append(("__remove_role__", "- Remove custom role", False))
+            menu_opts.extend(
+                [
+                    ("usage", f"usage gate        pause below {usage.get('min_remaining_pct', 10)}% remaining", False),
+                    ("scope", f"target scope      {scope} ({scope_path})", False),
+                    ("save", f"Save & exit{' *unsaved changes*' if dirty else ''}", False),
+                    ("quit", "Quit without saving", False),
+                ]
+            )
 
             choice = select_menu("Configure tri-model-team", menu_opts)
             if choice is None or choice == "quit":
@@ -322,6 +330,84 @@ def run_tui(target_dir: Path, initial_scope: str) -> int:
                 save_toml_file(scope_path, override_data)
                 print(f"{GREEN}└  Saved configuration to {scope_path}{RESET}")
                 return 0
+
+            if choice == "__add_role__":
+                rname = prompt_text("New role name (lowercase, e.g. security_auditor, test_writer)")
+                if not rname:
+                    continue
+                err = tc.validate_custom_role_name(rname)
+                if err:
+                    print(f"{RED}│  {err}{RESET}")
+                    continue
+                if rname in all_roles:
+                    print(f"{RED}│  Role '{rname}' already exists.{RESET}")
+                    continue
+                desc = prompt_text(f"{rname} · Short description (optional)", default="") or ""
+                mode = select_menu(
+                    f"{rname} · Execution mode",
+                    [
+                        ("write", "write      — can edit code/files in target directory", False),
+                        ("read-only", "read-only  — analysis / audit / review only (no edits)", False),
+                        ("restricted", "restricted — Claude --restricted (UI/files only, no Bash)", False),
+                    ],
+                )
+                if mode is None:
+                    continue
+                new_prov = select_menu(
+                    f"{rname} · Provider",
+                    [
+                        ("agy", "agy    — Antigravity (Gemini 4 Neon / Carbon / Hydrogen)", False),
+                        ("codex", "codex  — Codex CLI (GPT 6.2 Astra / etc.)", False),
+                        ("claude", "claude — Claude Code CLI (Fable / etc.)", False),
+                    ],
+                )
+                if new_prov is None:
+                    continue
+                if new_prov == "agy":
+                    if agy_models_cache is None:
+                        agy_models_cache = discover_agy_models()
+                    raw_models = agy_models_cache
+                else:
+                    raw_models = PROVIDER_MODELS_FALLBACK[new_prov]
+                model_opts = [(mid, f"{mid} — {lbl}" if mid else lbl, False) for mid, lbl in raw_models]
+                model_opts.append(("__custom__", "Custom model name...", False))
+                new_model = select_menu(f"{rname} · Model ({new_prov})", model_opts)
+                if new_model is None:
+                    continue
+                if new_model == "__custom__":
+                    entered = prompt_text(f"Enter custom {new_prov} model ID", default="")
+                    if entered is None:
+                        continue
+                    new_model = entered
+                new_effort = select_menu(
+                    f"{rname} · Reasoning Effort",
+                    [(val, lbl, False) for val, lbl in EFFORT_OPTIONS],
+                )
+                if new_effort is None:
+                    continue
+                sys_prompt = prompt_text(f"{rname} · Optional system instructions (Enter to skip)", default="") or ""
+                role_entry: dict[str, Any] = {
+                    "provider": new_prov,
+                    "model": new_model,
+                    "effort": new_effort,
+                    "mode": mode,
+                }
+                if desc:
+                    role_entry["description"] = desc
+                if sys_prompt:
+                    role_entry["system_prompt"] = sys_prompt
+                override_data.setdefault("roles", {})[rname] = role_entry
+                dirty = True
+                continue
+
+            if choice == "__remove_role__":
+                rem_opts = [(r, f"{r} ({roles.get(r, {}).get('provider')}/{roles.get(r, {}).get('model') or 'default'})", False) for r in custom_roles]
+                to_rem = select_menu("Remove custom role", rem_opts)
+                if to_rem:
+                    override_data.get("roles", {}).pop(to_rem, None)
+                    merged_cfg.get("roles", {}).pop(to_rem, None)
+                    dirty = True
+                continue
 
             if choice == "scope":
                 new_scope = select_menu(
@@ -450,6 +536,17 @@ def run_tui(target_dir: Path, initial_scope: str) -> int:
                 )
                 if ans is not None:
                     role_ov["restricted"] = ans == "true"
+            elif role not in tc.BUILTIN_ROLES:
+                cur_mode = rc.get("mode", "write")
+                mode_opts = [
+                    ("write", "write      — can edit code/files in target directory", False),
+                    ("read-only", "read-only  — analysis / audit / review only (no edits)", False),
+                    ("restricted", "restricted — Claude --restricted (UI/files only, no Bash)", False),
+                ]
+                m_idx = next((i for i, o in enumerate(mode_opts) if o[0] == cur_mode), 0)
+                new_mode = select_menu(f"{role} · Execution mode", mode_opts, initial_index=m_idx)
+                if new_mode is not None:
+                    role_ov["mode"] = new_mode
 
             dirty = True
     except KeyboardInterrupt:
@@ -483,8 +580,30 @@ def parse_args() -> argparse.Namespace:
     s_show.add_argument("--target", default=".", help="Repo directory.")
     s_show.add_argument("--json", action="store_true", help="Emit JSON.")
 
-    s_set = sub.add_parser("set", help="Update a role's provider, model, and/or effort non-interactively.")
-    s_set.add_argument("--role", required=True, choices=tc.VALID_ROLES)
+    s_add = sub.add_parser("add", help="Add a new custom role to team.toml.")
+    s_add.add_argument("--role", required=True, help="New custom role name (e.g. security_auditor, test_writer).")
+    s_add.add_argument("--provider", required=True, choices=tc.VALID_PROVIDERS)
+    s_add.add_argument("--model", default="", help="Model ID/alias (default: inherit CLI default).")
+    s_add.add_argument(
+        "--effort",
+        default="",
+        choices=("", "default", *tc.VALID_EFFORTS),
+        help="Reasoning effort (default|low|medium|high|xhigh|max).",
+    )
+    s_add.add_argument("--mode", default="write", choices=tc.VALID_MODES, help="Execution mode (write|read-only|restricted).")
+    s_add.add_argument("--description", default="", help="Short description of what this role owns.")
+    s_add.add_argument("--system-prompt", default="", help="Optional role-specific system instructions.")
+    s_add.add_argument("--ban", action="append", default=[], help="Banned model pattern for this role (repeatable).")
+    s_add.add_argument("--scope", choices=("global", "repo"), default="global")
+    s_add.add_argument("--target", default=".")
+
+    s_rem = sub.add_parser("remove", help="Remove a custom role from the target override file.")
+    s_rem.add_argument("--role", required=True, help="Custom role name to remove.")
+    s_rem.add_argument("--scope", choices=("global", "repo"), default="global")
+    s_rem.add_argument("--target", default=".")
+
+    s_set = sub.add_parser("set", help="Update any role's provider, model, and/or effort non-interactively.")
+    s_set.add_argument("--role", required=True, help="Role name (built-in or custom).")
     s_set.add_argument("--provider", choices=tc.VALID_PROVIDERS)
     s_set.add_argument("--model", help="Model ID/alias (use 'default' or '' to inherit CLI default).")
     s_set.add_argument(
@@ -492,10 +611,13 @@ def parse_args() -> argparse.Namespace:
         choices=("", "default", *tc.VALID_EFFORTS),
         help="Reasoning effort (default|low|medium|high|xhigh|max).",
     )
+    s_set.add_argument("--mode", choices=tc.VALID_MODES, help="For custom roles: execution mode.")
+    s_set.add_argument("--description", help="For custom roles: short description.")
+    s_set.add_argument("--system-prompt", help="For custom roles: system instructions.")
     s_set.add_argument("--can-edit-code", type=parse_bool, help="For orchestrator: allow editing code directly.")
     s_set.add_argument("--default-rounds", type=int, choices=(1, 2), help="For reviewer: default review rounds.")
     s_set.add_argument("--restricted", type=parse_bool, help="For ui_designer: enforce --restricted mode.")
-    s_set.add_argument("--allow-banned", action="store_true", help="Allow saving a banned reviewer model.")
+    s_set.add_argument("--allow-banned", action="store_true", help="Allow saving a banned model.")
     s_set.add_argument("--scope", choices=("global", "repo"), default="global")
     s_set.add_argument("--target", default=".")
 
@@ -533,20 +655,88 @@ def main() -> int:
         for s in sources:
             print(f"  - {s}")
         print("\nRoles:")
-        for role in tc.VALID_ROLES:
+        for role in tc.get_all_roles(cfg):
             rc = cfg.get("roles", {}).get(role, {})
+            tag = "" if role in tc.BUILTIN_ROLES else f" [custom:{rc.get('mode', 'write')}]"
             print(
-                f"  {role:12s}: provider={rc.get('provider')} | "
+                f"  {role:16s}: provider={rc.get('provider')} | "
                 f"model={rc.get('model') or '(cli default)'} | "
-                f"effort={rc.get('effort') or '(cli default)'}"
+                f"effort={rc.get('effort') or '(cli default)'}{tag}"
             )
         print(f"\nUsage gate: pause below {cfg.get('usage', {}).get('min_remaining_pct', 10)}% remaining")
+        return 0
+
+    if args.cmd == "add":
+        target = Path(args.target)
+        scope_path = get_scope_path(args.scope, target)
+        err = tc.validate_custom_role_name(args.role)
+        if err:
+            print(f"[tri-config] Error: {err}", file=sys.stderr)
+            return 2
+        merged_cfg, _ = tc.load_config(target_dir=target)
+        if args.role in merged_cfg.get("roles", {}):
+            print(
+                f"[tri-config] Error: role '{args.role}' already exists. Use `tri-config set --role {args.role}` to edit it.",
+                file=sys.stderr,
+            )
+            return 2
+        model_val = "" if args.model.strip().lower() == "default" else args.model.strip()
+        effort_val = "" if args.effort == "default" else args.effort
+        if model_val and args.ban:
+            hit = tc.match_banned_model(model_val, args.ban)
+            if hit:
+                print(
+                    f"[tri-config] BLOCKED: model '{model_val}' matches banned pattern '{hit}'.",
+                    file=sys.stderr,
+                )
+                return tc.EXIT_BANNED_MODEL
+        override_data = load_toml_file(scope_path)
+        entry: dict[str, Any] = {
+            "provider": args.provider,
+            "model": model_val,
+            "effort": effort_val,
+            "mode": args.mode,
+        }
+        if args.description.strip():
+            entry["description"] = args.description.strip()
+        if args.system_prompt.strip():
+            entry["system_prompt"] = args.system_prompt.strip()
+        if args.ban:
+            entry["banned_models"] = args.ban
+        override_data.setdefault("roles", {})[args.role] = entry
+        save_toml_file(scope_path, override_data)
+        print(
+            f"[tri-config] Added role '{args.role}' -> provider={args.provider} | "
+            f"model={model_val or '(cli default)'} | effort={effort_val or '(cli default)'} | "
+            f"mode={args.mode} ({scope_path})"
+        )
+        return 0
+
+    if args.cmd == "remove":
+        if args.role in tc.BUILTIN_ROLES:
+            print(f"[tri-config] Error: cannot remove built-in role '{args.role}'.", file=sys.stderr)
+            return 2
+        scope_path = get_scope_path(args.scope, Path(args.target))
+        override_data = load_toml_file(scope_path)
+        roles_tbl = override_data.get("roles", {})
+        if args.role not in roles_tbl:
+            print(f"[tri-config] Role '{args.role}' not found in {scope_path}.", file=sys.stderr)
+            return 2
+        del roles_tbl[args.role]
+        save_toml_file(scope_path, override_data)
+        print(f"[tri-config] Removed custom role '{args.role}' from {scope_path}")
         return 0
 
     if args.cmd == "set":
         target = Path(args.target)
         scope_path = get_scope_path(args.scope, target)
         merged_cfg, _ = tc.load_config(target_dir=target)
+        if args.role not in tc.get_all_roles(merged_cfg):
+            print(
+                f"[tri-config] Error: unknown role '{args.role}'. Use `tri-config add --role {args.role} ...` to create it.",
+                file=sys.stderr,
+            )
+            return 2
         override_data = load_toml_file(scope_path)
         role_ov = override_data.setdefault("roles", {}).setdefault(args.role, {})
 
@@ -554,12 +744,12 @@ def main() -> int:
         if args.model is not None:
             new_model = "" if args.model.strip().lower() == "default" else args.model.strip()
 
-        if args.role == "reviewer" and new_model and not args.allow_banned:
-            banned = list(merged_cfg.get("roles", {}).get("reviewer", {}).get("banned_models", []))
+        banned = list(merged_cfg.get("roles", {}).get(args.role, {}).get("banned_models", []))
+        if banned and new_model and not args.allow_banned:
             hit = tc.match_banned_model(new_model, banned)
             if hit:
                 print(
-                    f"[tri-config] BLOCKED: model '{new_model}' matches banned reviewer pattern '{hit}'. "
+                    f"[tri-config] BLOCKED: model '{new_model}' matches banned pattern '{hit}' for role '{args.role}'. "
                     "Pass --allow-banned to override.",
                     file=sys.stderr,
                 )
@@ -571,6 +761,12 @@ def main() -> int:
             role_ov["model"] = new_model
         if args.effort is not None:
             role_ov["effort"] = "" if args.effort == "default" else args.effort
+        if args.mode is not None:
+            role_ov["mode"] = args.mode
+        if args.description is not None:
+            role_ov["description"] = args.description.strip()
+        if args.system_prompt is not None:
+            role_ov["system_prompt"] = args.system_prompt.strip()
         if args.can_edit_code is not None:
             role_ov["can_edit_code"] = args.can_edit_code
         if args.default_rounds is not None:

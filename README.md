@@ -56,11 +56,23 @@ tri-config                # edit ~/.config/tri-model-team/team.toml (global)
 tri-config --scope repo   # edit <repo>/.agents/tri-model-team.toml (per-repo)
 ```
 
-Or configure non-interactively (also used by `agy` chat via `ask_question`):
+Or configure and add custom roles non-interactively (also used by `agy` chat via `ask_question`):
 
 ```bash
+# Edit a built-in role
 tri-config set --role worker --provider agy --model gemini-4-carbon-high --effort high
 tri-config set --role reviewer --provider codex --model gpt-6.2-astra --effort xhigh
+
+# Add a custom role (e.g. read-only security auditor)
+tri-config add --role security_auditor --provider claude --model fable --effort high \
+  --mode read-only --description "Security & threat-model auditor" --ban opus-5-5
+
+# Dispatch the custom role directly
+tri-run security_auditor /path/to/repo "Audit auth and session handling"
+
+# Remove a custom role
+tri-config remove --role security_auditor
+
 tri-config set-usage --min-pct 10
 tri-config show
 ```

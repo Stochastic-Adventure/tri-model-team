@@ -14,9 +14,9 @@ description: >-
 # Tri-Model Engineering Team (Configurable 4-Role Orchestration)
 
 Scripts live in this skill's `scripts/` directory:
-- `scripts/tri-config` — interactive arrow-key TUI (for terminal) & non-interactive `set`/`show`/`reset`/`install-bins` CLI (for `agy` chat)
-- `scripts/tri-run` — unified 4-role dispatcher (`config`, `orchestrator`, `worker`, `reviewer`, `ui_designer`)
-- `scripts/tri-usage` — live `agy` quota check + local rolling 5h/7d usage ledger (`status`, `check`)
+- `scripts/tri-config` — interactive arrow-key TUI (for terminal) & non-interactive `add`/`remove`/`set`/`show`/`reset`/`install-bins` CLI (for `agy` chat)
+- `scripts/tri-run` — unified multi-role dispatcher (`config`, `orchestrator`, `worker`, `reviewer`, `ui_designer`, plus any custom role via `tri-run <custom_role>` or `tri-run role <custom_role>`)
+- `scripts/tri-usage` — live `agy` quota check + local rolling 5h/7d usage ledger (`status`, `check`) for all built-in and custom roles
 - Legacy direct wrappers (`scripts/codex-worker`, `scripts/codex-review`, `scripts/claude-ui`) remain available for compatibility, but prefer `scripts/tri-run`.
 
 Absolute base path: resolve `<skill_dir>` to the directory containing this `SKILL.md` (or invoke `tri-run`, `tri-usage`, `tri-config` directly if linked onto `PATH` via `<skill_dir>/scripts/tri-config install-bins`).
@@ -59,6 +59,23 @@ Defaults live in [team.toml](./team.toml) and can be overridden globally (`~/.co
     --provider <agy|codex|claude> --model <model|default> \
     --effort <default|low|medium|high|xhigh|max> --scope <global|repo>
   ```
+
+### Adding & Managing Custom Roles
+
+You can add unlimited custom roles beyond the 4 defaults (e.g. `security_auditor`, `test_writer`, `docs_writer`, `perf_engineer`) with their own `provider`, `model`, `effort`, `mode` (`write` | `read-only` | `restricted`), optional `system_prompt`, and optional `banned_models`:
+- **In terminal TUI**: run `tri-config` → select **`+ Add new custom role`** (or **`- Remove custom role`**).
+- **Via CLI / `agy` chat**:
+  ```bash
+  <skill_dir>/scripts/tri-config add \
+    --role security_auditor --provider claude --model fable --effort high \
+    --mode read-only --description "Threat modeling and security audit" \
+    --ban opus-5-5 --ban sonnet --scope global
+  ```
+- **Dispatch any custom role** (shorthand or explicit `role` subcommand):
+  ```bash
+  <skill_dir>/scripts/tri-run security_auditor <repo_dir> "Audit auth and token handling..."
+  ```
+- **Remove a custom role**: `<skill_dir>/scripts/tri-config remove --role security_auditor --scope global` (built-in roles are protected from removal).
 
 ### Switching Roles on the Fly
 
