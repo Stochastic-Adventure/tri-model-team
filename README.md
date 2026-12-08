@@ -26,20 +26,14 @@ Every role's `provider`, `model`, and `effort` can be changed independently via:
 
 ## Installation
 
-### Via `skills` CLI
+Install and keep updated via the `skills` CLI (lockfile-tracked):
 
 ```bash
 npx skills add Stochastic-Adventure/tri-model-team -g
+npx skills update -g
 ```
 
-### Manual Clone (Antigravity Global)
-
-```bash
-mkdir -p ~/.gemini/config/skills
-git clone https://github.com/Stochastic-Adventure/tri-model-team.git \
-  ~/.gemini/config/skills/tri-model-team
-chmod +x ~/.gemini/config/skills/tri-model-team/scripts/*
-```
+For manual/offline installs, copy this repository directory into your agent's skills folder (e.g. `~/.gemini/config/skills/tri-model-team` or `.agents/skills/tri-model-team`) and ensure `scripts/*` are executable (`chmod +x scripts/*`).
 
 ## Interactive CLI Configurator (`tri-config`)
 
