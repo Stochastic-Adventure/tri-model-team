@@ -1,0 +1,46 @@
+name: Signed Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+
+      - name: Build deterministic release archive and SHA256SUMS
+        run: |
+          mkdir -p dist
+          TAG="${GITHUB_REF_NAME}"
+          git archive --format=tar.gz --prefix="tri-model-team/" -o "dist/tri-model-team-${TAG}.tar.gz" "${TAG}"
+          (
+            cd dist
+            sha256sum "tri-model-team-${TAG}.tar.gz" > SHA256SUMS
+          )
+          sha256sum SKILL.md team.toml scripts/tri_common.py scripts/tri-config scripts/tri-run scripts/tri-usage >> dist/SHA256SUMS
+          cat dist/SHA256SUMS
+
+      - name: Attest build provenance (Sigstore)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/tri-model-team-*.tar.gz
+            dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/tri-model-team-"${GITHUB_REF_NAME}".tar.gz \
+            dist/SHA256SUMS \
+            --generate-notes

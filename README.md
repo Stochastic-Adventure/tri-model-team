@@ -35,6 +35,21 @@ npx skills update -g
 
 For manual/offline installs, copy this repository directory into your agent's skills folder (e.g. `~/.gemini/config/skills/tri-model-team` or `.agents/skills/tri-model-team`) and ensure `scripts/*` are executable (`chmod +x scripts/*`).
 
+### Release Integrity & Verification
+
+Tagged releases (`v*`) are built by GitHub Actions with `SHA256SUMS` digests and keyless Sigstore build-provenance attestations:
+
+```bash
+# Download a tagged release tarball and SHA256SUMS
+gh release download v1.0.0 --repo Stochastic-Adventure/tri-model-team
+
+# 1. Verify Sigstore provenance signature
+gh attestation verify tri-model-team-v1.0.0.tar.gz --repo Stochastic-Adventure/tri-model-team
+
+# 2. Verify SHA-256 digest
+sha256sum -c --ignore-missing SHA256SUMS
+```
+
 ## Interactive CLI Configurator (`tri-config`)
 
 Install the short commands (`tri-config`, `tri-run`, `tri-usage`) onto your `PATH` (`~/.local/bin`):
