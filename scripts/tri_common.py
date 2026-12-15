@@ -538,8 +538,8 @@ def check_dsh_api_key_status(
 def save_dsh_api_key(api_key: str, key_name: str = "DEEPSEEK_API_KEY") -> Path:
     """Atomically store `key_name` in `$DSH_HOME/.credentials.yaml` with `0600` perms.
 
-    Preserves any other existing entries/comments in the file. Matches the exact
-    format and owner-only permission requirement of `@deepseek-ai/dsh-credentials-local`.
+    Supports both `@deepseek-ai/dsh@0.3.x` structured format (`version: 1` + `refs:`)
+    and legacy flat `KEY: "value"` files, preserving unrelated entries/comments.
     """
     cleaned = api_key.strip()
     if not cleaned:
@@ -556,18 +556,67 @@ def save_dsh_api_key(api_key: str, key_name: str = "DEEPSEEK_API_KEY") -> Path:
         existing_lines = cred_path.read_text(encoding="utf-8").splitlines()
 
     # JSON double-quoted string is valid YAML scalar and safely escapes quotes/backslashes.
-    entry_line = f"{key_name}: {json.dumps(cleaned)}"
-    key_re = re.compile(rf"^\s*{re.escape(key_name)}\s*:")
-    replaced = False
-    out_lines: list[str] = []
-    for line in existing_lines:
-        if not replaced and key_re.match(line):
-            out_lines.append(entry_line)
-            replaced = True
-        else:
+    val_yaml = json.dumps(cleaned)
+    non_empty = [l for l in existing_lines if l.strip() and not l.strip().startswith("#")]
+
+    if not non_empty:
+        # Fresh file: emit dsh 0.3.x structured schema
+        out_lines = [
+            *existing_lines,
+            "version: 1",
+            "refs:",
+            f"  {key_name}: {val_yaml}",
+            "records: {}",
+        ]
+    elif any(re.match(r"^\s*version\s*:", l) for l in existing_lines):
+        # Structured dsh 0.3.x schema (`version: 1`, `refs:`, `records:`)
+        key_re = re.compile(rf"^(\s+){re.escape(key_name)}\s*:")
+        replaced = False
+        out_lines = []
+        in_refs = False
+        refs_line_idx: int | None = None
+        for idx, line in enumerate(existing_lines):
+            if re.match(r"^refs\s*:\s*\{\s*\}\s*$", line):
+                out_lines.append("refs:")
+                out_lines.append(f"  {key_name}: {val_yaml}")
+                replaced = True
+                continue
+            if re.match(r"^refs\s*:\s*$", line):
+                in_refs = True
+                refs_line_idx = len(out_lines)
+                out_lines.append(line)
+                continue
+            if in_refs and line and not line[0].isspace() and not line.startswith("#"):
+                if not replaced:
+                    out_lines.append(f"  {key_name}: {val_yaml}")
+                    replaced = True
+                in_refs = False
+            if in_refs and not replaced:
+                m = key_re.match(line)
+                if m:
+                    out_lines.append(f"{m.group(1)}{key_name}: {val_yaml}")
+                    replaced = True
+                    continue
             out_lines.append(line)
-    if not replaced:
-        out_lines.append(entry_line)
+        if not replaced:
+            if refs_line_idx is not None:
+                out_lines.insert(refs_line_idx + 1, f"  {key_name}: {val_yaml}")
+            else:
+                out_lines.extend(["refs:", f"  {key_name}: {val_yaml}"])
+    else:
+        # Legacy flat YAML schema
+        entry_line = f"{key_name}: {val_yaml}"
+        key_re = re.compile(rf"^\s*{re.escape(key_name)}\s*:")
+        replaced = False
+        out_lines = []
+        for line in existing_lines:
+            if not replaced and key_re.match(line):
+                out_lines.append(entry_line)
+                replaced = True
+            else:
+                out_lines.append(line)
+        if not replaced:
+            out_lines.append(entry_line)
 
     content = "\n".join(out_lines).rstrip() + "\n"
     fd, tmp_name = tempfile.mkstemp(prefix=".credentials-", suffix=".tmp", dir=str(dsh_home))
@@ -591,7 +640,7 @@ def find_dsh_command() -> list[str]:
     Resolution order:
       1. `dsh` on PATH
       2. Cached npx binary under `~/.npm/_npx/*/node_modules/.bin/dsh` (newest first)
-      3. `npx --yes @deepseek-ai/dsh` if `npx` is on PATH
+      3. `npx --yes @deepseek-ai/dsh@latest` if `npx` is on PATH
       4. Literal `["dsh"]` fallback
     """
     direct = shutil.which("dsh")
@@ -614,7 +663,7 @@ def find_dsh_command() -> list[str]:
 
     npx_bin = shutil.which("npx")
     if npx_bin:
-        return [npx_bin, "--yes", "@deepseek-ai/dsh"]
+        return [npx_bin, "--yes", "@deepseek-ai/dsh@latest"]
 
     return ["dsh"]
 
