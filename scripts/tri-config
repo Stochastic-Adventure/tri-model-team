@@ -6,7 +6,8 @@ Usage:
   tri-config show [--target DIR]     Show resolved multi-role configuration
   tri-config add --role NAME ...     Add a new custom role (e.g. security_auditor, docs_writer)
   tri-config remove --role NAME      Remove a custom role (built-in roles are protected)
-  tri-config set --role R ...        Set provider/model/effort on any role non-interactively
+  tri-config set --role R ...        Set provider/model/effort/dsh-mode on any role
+  tri-config setup-dsh [--check]     Paste and save DEEPSEEK_API_KEY into ~/.dsh/.credentials.yaml (0600)
   tri-config set-usage ...           Update usage threshold / soft budgets
   tri-config reset [--scope ...]     Remove override file to restore defaults
   tri-config install-bins            Symlink tri-config, tri-run, tri-usage into ~/.local/bin
@@ -15,6 +16,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import os
 import subprocess
@@ -62,7 +64,27 @@ PROVIDER_MODELS_FALLBACK: dict[str, list[tuple[str, str]]] = {
         ("sonnet", "Claude Sonnet"),
         ("haiku", "Claude Haiku"),
     ],
+    "dsh": [
+        ("", "(cli default — deepseek-v4-flash)"),
+        ("deepseek-v4-flash", "DeepSeek-V4-Flash (V4.1-Flash-1214, 1M ctx, parallel tools)"),
+        ("deepseek-v4-pro", "DeepSeek-V4-Pro (1M ctx)"),
+    ],
 }
+
+DSH_MODE_OPTIONS: list[tuple[str, str]] = [
+    ("", "(default — native)"),
+    ("native", "native  — standard tool calls (default)"),
+    ("code", "code    — Code Mode / PTC (TypeScript SDK batching)"),
+    ("both", "both    — native tools + Code Mode"),
+    ("minimal", "minimal — lightweight shell + editor only"),
+]
+
+PROVIDER_MENU_OPTIONS: list[tuple[str, str, bool]] = [
+    ("agy", "agy    — Antigravity (Gemini 4 Neon / Carbon / Hydrogen)", False),
+    ("codex", "codex  — Codex CLI (GPT 6.2 Astra / etc.)", False),
+    ("claude", "claude — Claude Code CLI (Fable / etc.)", False),
+    ("dsh", "dsh    — DeepSeek Harness (deepseek-v4-flash / deepseek-v4-pro)", False),
+]
 
 EFFORT_OPTIONS: list[tuple[str, str]] = [
     ("", "(cli default)"),
@@ -264,6 +286,46 @@ def prompt_text(title: str, default: str = "") -> str | None:
     return val if val else default
 
 
+def prompt_secret(title: str) -> str | None:
+    try:
+        val = getpass.getpass(f"{CYAN}◆{RESET}  {BOLD}{title}{RESET}: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        return None
+    return val
+
+
+def run_dsh_key_wizard(target_dir: Path, allow_skip: bool = True) -> bool:
+    """Interactive masked wizard to paste and save DEEPSEEK_API_KEY to ~/.dsh/.credentials.yaml (0600)."""
+    has_key, source = tc.check_dsh_api_key_status(cwd=target_dir)
+    dsh_cmd = tc.find_dsh_command()
+    cred_path = tc.dsh_credentials_path()
+
+    print(f"{GRAY}│  DeepSeek Harness launcher: {' '.join(dsh_cmd)}{RESET}")
+    if has_key:
+        print(f"{GREEN}│  DEEPSEEK_API_KEY currently configured via: {source}{RESET}")
+    else:
+        print(f"{YELLOW}│  DEEPSEEK_API_KEY is not configured yet.{RESET}")
+    print(f"{GRAY}│  Saved locally to {cred_path} (chmod 0600 — never written to team.toml or git).{RESET}")
+
+    hint = "Paste DEEPSEEK_API_KEY (hidden, Enter to skip)" if allow_skip else "Paste DEEPSEEK_API_KEY (hidden)"
+    entered = prompt_secret(hint)
+    if entered is None or entered == "":
+        if allow_skip:
+            print(f"{GRAY}│  Skipped DeepSeek API key update.{RESET}")
+        else:
+            print(f"{RED}│  Cancelled (no key provided).{RESET}")
+        return False
+
+    try:
+        saved_path = tc.save_dsh_api_key(entered)
+    except (ValueError, OSError) as exc:
+        print(f"{RED}│  Failed to save API key: {exc}{RESET}")
+        return False
+
+    print(f"{GREEN}◇  Saved DEEPSEEK_API_KEY to {saved_path} (mode 0600){RESET}")
+    return True
+
+
 def run_tui(target_dir: Path, initial_scope: str) -> int:
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         print(
@@ -304,16 +366,21 @@ def run_tui(target_dir: Path, initial_scope: str) -> int:
                     extra = f" · restricted={r.get('restricted', True)}"
                 elif rname not in tc.BUILTIN_ROLES:
                     extra = f" · custom/{r.get('mode', 'write')}"
+                if prov == "dsh" or r.get("dsh_mode"):
+                    extra += f" · dsh={r.get('dsh_mode') or 'native'}"
                 return f"{rname:16s}  {prov:6s} | model={mod} | effort={eff}{extra}"
 
             all_roles = tc.get_all_roles(eff_cfg)
             custom_roles = [r for r in all_roles if r not in tc.BUILTIN_ROLES]
+            dsh_ok, dsh_src = tc.check_dsh_api_key_status(cwd=target_dir)
+            dsh_key_label = f"configured ({dsh_src})" if dsh_ok else "not set (press Enter to paste key)"
             menu_opts: list[tuple[str, str, bool]] = [(r, fmt_role(r), False) for r in all_roles]
             menu_opts.append(("__add_role__", "+ Add new custom role", False))
             if custom_roles:
                 menu_opts.append(("__remove_role__", "- Remove custom role", False))
             menu_opts.extend(
                 [
+                    ("dsh_key", f"DeepSeek API key  {dsh_key_label}", False),
                     ("usage", f"usage gate        pause below {usage.get('min_remaining_pct', 10)}% remaining", False),
                     ("scope", f"target scope      {scope} ({scope_path})", False),
                     ("save", f"Save & exit{' *unsaved changes*' if dirty else ''}", False),
@@ -353,14 +420,7 @@ def run_tui(target_dir: Path, initial_scope: str) -> int:
                 )
                 if mode is None:
                     continue
-                new_prov = select_menu(
-                    f"{rname} · Provider",
-                    [
-                        ("agy", "agy    — Antigravity (Gemini 4 Neon / Carbon / Hydrogen)", False),
-                        ("codex", "codex  — Codex CLI (GPT 6.2 Astra / etc.)", False),
-                        ("claude", "claude — Claude Code CLI (Fable / etc.)", False),
-                    ],
-                )
+                new_prov = select_menu(f"{rname} · Provider", PROVIDER_MENU_OPTIONS)
                 if new_prov is None:
                     continue
                 if new_prov == "agy":
@@ -385,6 +445,18 @@ def run_tui(target_dir: Path, initial_scope: str) -> int:
                 )
                 if new_effort is None:
                     continue
+                new_dsh_mode = ""
+                if new_prov == "dsh":
+                    picked_mode = select_menu(
+                        f"{rname} · DeepSeek Harness operation mode",
+                        [(val, lbl, False) for val, lbl in DSH_MODE_OPTIONS],
+                    )
+                    if picked_mode is None:
+                        continue
+                    new_dsh_mode = picked_mode
+                    has_key, _ = tc.check_dsh_api_key_status(cwd=target_dir)
+                    if not has_key:
+                        run_dsh_key_wizard(target_dir, allow_skip=True)
                 sys_prompt = prompt_text(f"{rname} · Optional system instructions (Enter to skip)", default="") or ""
                 role_entry: dict[str, Any] = {
                     "provider": new_prov,
@@ -392,6 +464,8 @@ def run_tui(target_dir: Path, initial_scope: str) -> int:
                     "effort": new_effort,
                     "mode": mode,
                 }
+                if new_dsh_mode:
+                    role_entry["dsh_mode"] = new_dsh_mode
                 if desc:
                     role_entry["description"] = desc
                 if sys_prompt:
@@ -425,6 +499,10 @@ def run_tui(target_dir: Path, initial_scope: str) -> int:
                     dirty = False
                 continue
 
+            if choice == "dsh_key":
+                run_dsh_key_wizard(target_dir, allow_skip=True)
+                continue
+
             if choice == "usage":
                 cur_pct = str(usage.get("min_remaining_pct", 10))
                 val = prompt_text("Minimum remaining % before pausing (0-100)", default=cur_pct)
@@ -437,15 +515,11 @@ def run_tui(target_dir: Path, initial_scope: str) -> int:
                         print(f"{RED}│  Invalid number: {val}{RESET}")
                 continue
 
-            # Editing one of the 4 roles
+            # Editing one of the roles
             role = choice
             rc = roles.get(role, {})
             cur_prov = rc.get("provider", "agy")
-            prov_opts = [
-                ("agy", "agy    — Antigravity (Gemini 4 Neon / Carbon / Hydrogen)", False),
-                ("codex", "codex  — Codex CLI (GPT 6.2 Astra / etc.)", False),
-                ("claude", "claude — Claude Code CLI (Fable / etc.)", False),
-            ]
+            prov_opts = PROVIDER_MENU_OPTIONS
             prov_idx = next((i for i, o in enumerate(prov_opts) if o[0] == cur_prov), 0)
             new_prov = select_menu(f"{role} · Provider", prov_opts, initial_index=prov_idx)
             if new_prov is None:
@@ -463,7 +537,7 @@ def run_tui(target_dir: Path, initial_scope: str) -> int:
             cur_model = rc.get("model", "")
             model_opts: list[tuple[str, str, bool]] = []
             for mid, label in raw_models:
-                hit = tc.match_banned_model(mid, banned) if (role == "reviewer" and mid) else None
+                hit = tc.match_banned_model(mid, banned, provider=new_prov) if (role == "reviewer" and mid) else None
                 if hit:
                     model_opts.append((mid, f"{label} [BANNED: '{hit}']", True))
                 else:
@@ -480,7 +554,7 @@ def run_tui(target_dir: Path, initial_scope: str) -> int:
                 if entered is None:
                     continue
                 if role == "reviewer":
-                    hit = tc.match_banned_model(entered, banned)
+                    hit = tc.match_banned_model(entered, banned, provider=new_prov)
                     if hit:
                         print(f"{RED}│  Blocked: '{entered}' matches banned reviewer pattern '{hit}'.{RESET}")
                         continue
@@ -498,6 +572,17 @@ def run_tui(target_dir: Path, initial_scope: str) -> int:
             role_ov["provider"] = new_prov
             role_ov["model"] = new_model
             role_ov["effort"] = new_effort
+
+            if new_prov == "dsh":
+                cur_dsh_mode = rc.get("dsh_mode", "")
+                dm_opts = [(val, lbl, False) for val, lbl in DSH_MODE_OPTIONS]
+                dm_idx = next((i for i, o in enumerate(dm_opts) if o[0] == cur_dsh_mode), 0)
+                new_dsh_mode = select_menu(f"{role} · DeepSeek Harness operation mode", dm_opts, initial_index=dm_idx)
+                if new_dsh_mode is not None:
+                    role_ov["dsh_mode"] = new_dsh_mode
+                has_key, _ = tc.check_dsh_api_key_status(cwd=target_dir)
+                if not has_key:
+                    run_dsh_key_wizard(target_dir, allow_skip=True)
 
             # Role-specific toggle
             if role == "orchestrator":
@@ -591,6 +676,19 @@ def parse_args() -> argparse.Namespace:
         help="Reasoning effort (default|low|medium|high|xhigh|max).",
     )
     s_add.add_argument("--mode", default="write", choices=tc.VALID_MODES, help="Execution mode (write|read-only|restricted).")
+    s_add.add_argument(
+        "--dsh-mode",
+        default="",
+        choices=("", "default", *tc.VALID_DSH_MODES),
+        help="DeepSeek Harness operation mode (native|code|both|minimal) when provider=dsh.",
+    )
+    s_add.add_argument(
+        "--dsh-permission-mode",
+        default="",
+        choices=("", "default", *tc.VALID_DSH_PERMISSION_MODES),
+        help="Optional DeepSeek Harness sandbox mode override (read-only|workspace-write|danger-full-access).",
+    )
+    s_add.add_argument("--dsh-patch", action="append", default=[], help="Extra Cordis YAML patch path for dsh (repeatable).")
     s_add.add_argument("--description", default="", help="Short description of what this role owns.")
     s_add.add_argument("--system-prompt", default="", help="Optional role-specific system instructions.")
     s_add.add_argument("--ban", action="append", default=[], help="Banned model pattern for this role (repeatable).")
@@ -612,6 +710,17 @@ def parse_args() -> argparse.Namespace:
         help="Reasoning effort (default|low|medium|high|xhigh|max).",
     )
     s_set.add_argument("--mode", choices=tc.VALID_MODES, help="For custom roles: execution mode.")
+    s_set.add_argument(
+        "--dsh-mode",
+        choices=("", "default", *tc.VALID_DSH_MODES),
+        help="DeepSeek Harness operation mode (default|native|code|both|minimal).",
+    )
+    s_set.add_argument(
+        "--dsh-permission-mode",
+        choices=("", "default", *tc.VALID_DSH_PERMISSION_MODES),
+        help="DeepSeek Harness sandbox mode override (default|read-only|workspace-write|danger-full-access).",
+    )
+    s_set.add_argument("--dsh-patch", action="append", help="Set Cordis YAML patch path(s) for dsh (repeatable).")
     s_set.add_argument("--description", help="For custom roles: short description.")
     s_set.add_argument("--system-prompt", help="For custom roles: system instructions.")
     s_set.add_argument("--can-edit-code", type=parse_bool, help="For orchestrator: allow editing code directly.")
@@ -627,8 +736,18 @@ def parse_args() -> argparse.Namespace:
     s_usage.add_argument("--codex-tokens-weekly", type=int)
     s_usage.add_argument("--claude-usd-5h", type=float)
     s_usage.add_argument("--claude-usd-weekly", type=float)
+    s_usage.add_argument("--dsh-tokens-5h", type=int)
+    s_usage.add_argument("--dsh-tokens-weekly", type=int)
     s_usage.add_argument("--scope", choices=("global", "repo"), default="global")
     s_usage.add_argument("--target", default=".")
+
+    s_dsh = sub.add_parser(
+        "setup-dsh",
+        help="Configure DEEPSEEK_API_KEY in ~/.dsh/.credentials.yaml (mode 0600) for DeepSeek Harness.",
+    )
+    s_dsh.add_argument("--check", action="store_true", help="Check whether DEEPSEEK_API_KEY is configured (never prints key).")
+    s_dsh.add_argument("--from-stdin", action="store_true", help="Read DEEPSEEK_API_KEY from stdin without interactive prompt.")
+    s_dsh.add_argument("--target", default=".", help="Optional workspace directory for .env fallback check.")
 
     s_reset = sub.add_parser("reset", help="Delete the override file to restore skill defaults.")
     s_reset.add_argument("--scope", choices=("global", "repo"), default="global")
@@ -655,14 +774,23 @@ def main() -> int:
         for s in sources:
             print(f"  - {s}")
         print("\nRoles:")
+        any_dsh = False
         for role in tc.get_all_roles(cfg):
             rc = cfg.get("roles", {}).get(role, {})
             tag = "" if role in tc.BUILTIN_ROLES else f" [custom:{rc.get('mode', 'write')}]"
+            dsh_tag = ""
+            if rc.get("provider") == "dsh" or rc.get("dsh_mode"):
+                any_dsh = True
+                dsh_tag = f" | dsh_mode={rc.get('dsh_mode') or 'native'}"
             print(
                 f"  {role:16s}: provider={rc.get('provider')} | "
                 f"model={rc.get('model') or '(cli default)'} | "
-                f"effort={rc.get('effort') or '(cli default)'}{tag}"
+                f"effort={rc.get('effort') or '(cli default)'}{dsh_tag}{tag}"
             )
+        if any_dsh:
+            has_key, src = tc.check_dsh_api_key_status(cwd=Path(args.target))
+            status_str = f"configured ({src})" if has_key else "MISSING (run `tri-config setup-dsh`)"
+            print(f"\nDeepSeek API key: {status_str}")
         print(f"\nUsage gate: pause below {cfg.get('usage', {}).get('min_remaining_pct', 10)}% remaining")
         return 0
 
@@ -682,8 +810,10 @@ def main() -> int:
             return 2
         model_val = "" if args.model.strip().lower() == "default" else args.model.strip()
         effort_val = "" if args.effort == "default" else args.effort
+        dsh_mode_val = "" if args.dsh_mode == "default" else args.dsh_mode
+        dsh_perm_val = "" if args.dsh_permission_mode == "default" else args.dsh_permission_mode
         if model_val and args.ban:
-            hit = tc.match_banned_model(model_val, args.ban)
+            hit = tc.match_banned_model(model_val, args.ban, provider=args.provider)
             if hit:
                 print(
                     f"[tri-config] BLOCKED: model '{model_val}' matches banned pattern '{hit}'.",
@@ -697,6 +827,12 @@ def main() -> int:
             "effort": effort_val,
             "mode": args.mode,
         }
+        if dsh_mode_val:
+            entry["dsh_mode"] = dsh_mode_val
+        if dsh_perm_val:
+            entry["dsh_permission_mode"] = dsh_perm_val
+        if args.dsh_patch:
+            entry["dsh_patch"] = args.dsh_patch
         if args.description.strip():
             entry["description"] = args.description.strip()
         if args.system_prompt.strip():
@@ -705,10 +841,11 @@ def main() -> int:
             entry["banned_models"] = args.ban
         override_data.setdefault("roles", {})[args.role] = entry
         save_toml_file(scope_path, override_data)
+        dsh_extra = f" | dsh_mode={dsh_mode_val or 'native'}" if args.provider == "dsh" else ""
         print(
             f"[tri-config] Added role '{args.role}' -> provider={args.provider} | "
             f"model={model_val or '(cli default)'} | effort={effort_val or '(cli default)'} | "
-            f"mode={args.mode} ({scope_path})"
+            f"mode={args.mode}{dsh_extra} ({scope_path})"
         )
         return 0
 
@@ -744,9 +881,10 @@ def main() -> int:
         if args.model is not None:
             new_model = "" if args.model.strip().lower() == "default" else args.model.strip()
 
+        eff_provider = args.provider or merged_cfg.get("roles", {}).get(args.role, {}).get("provider")
         banned = list(merged_cfg.get("roles", {}).get(args.role, {}).get("banned_models", []))
         if banned and new_model and not args.allow_banned:
-            hit = tc.match_banned_model(new_model, banned)
+            hit = tc.match_banned_model(new_model, banned, provider=eff_provider)
             if hit:
                 print(
                     f"[tri-config] BLOCKED: model '{new_model}' matches banned pattern '{hit}' for role '{args.role}'. "
@@ -763,6 +901,12 @@ def main() -> int:
             role_ov["effort"] = "" if args.effort == "default" else args.effort
         if args.mode is not None:
             role_ov["mode"] = args.mode
+        if args.dsh_mode is not None:
+            role_ov["dsh_mode"] = "" if args.dsh_mode == "default" else args.dsh_mode
+        if args.dsh_permission_mode is not None:
+            role_ov["dsh_permission_mode"] = "" if args.dsh_permission_mode == "default" else args.dsh_permission_mode
+        if args.dsh_patch is not None:
+            role_ov["dsh_patch"] = args.dsh_patch
         if args.description is not None:
             role_ov["description"] = args.description.strip()
         if args.system_prompt is not None:
@@ -777,10 +921,11 @@ def main() -> int:
         save_toml_file(scope_path, override_data)
         updated_cfg, _ = tc.load_config(target_dir=target)
         rc = updated_cfg["roles"][args.role]
+        dsh_extra = f" | dsh_mode={rc.get('dsh_mode') or 'native'}" if rc.get("provider") == "dsh" else ""
         print(
             f"[tri-config] Saved {args.role} -> provider={rc.get('provider')} | "
-            f"model={rc.get('model') or '(cli default)'} | effort={rc.get('effort') or '(cli default)'} "
-            f"({scope_path})"
+            f"model={rc.get('model') or '(cli default)'} | effort={rc.get('effort') or '(cli default)'}"
+            f"{dsh_extra} ({scope_path})"
         )
         return 0
 
@@ -799,9 +944,46 @@ def main() -> int:
             u.setdefault("soft_budgets", {}).setdefault("claude", {})["usd_5h"] = args.claude_usd_5h
         if args.claude_usd_weekly is not None:
             u.setdefault("soft_budgets", {}).setdefault("claude", {})["usd_weekly"] = args.claude_usd_weekly
+        if args.dsh_tokens_5h is not None:
+            u.setdefault("soft_budgets", {}).setdefault("dsh", {})["tokens_5h"] = args.dsh_tokens_5h
+        if args.dsh_tokens_weekly is not None:
+            u.setdefault("soft_budgets", {}).setdefault("dsh", {})["tokens_weekly"] = args.dsh_tokens_weekly
         save_toml_file(scope_path, override_data)
         print(f"[tri-config] Updated usage settings in {scope_path}")
         return 0
+
+    if args.cmd == "setup-dsh":
+        target = Path(args.target)
+        if args.check:
+            has_key, source = tc.check_dsh_api_key_status(cwd=target)
+            dsh_cmd = tc.find_dsh_command()
+            print(f"[tri-config] dsh launcher: {' '.join(dsh_cmd)}")
+            if has_key:
+                print(f"[tri-config] DEEPSEEK_API_KEY: configured ({source})")
+                return 0
+            print("[tri-config] DEEPSEEK_API_KEY: missing (run `tri-config setup-dsh` to configure)")
+            return 1
+        if args.from_stdin:
+            raw_key = sys.stdin.read().strip()
+            if not raw_key:
+                print("[tri-config] Error: empty API key on stdin.", file=sys.stderr)
+                return 2
+            try:
+                saved = tc.save_dsh_api_key(raw_key)
+            except (ValueError, OSError) as exc:
+                print(f"[tri-config] Error: {exc}", file=sys.stderr)
+                return 2
+            print(f"[tri-config] Saved DEEPSEEK_API_KEY to {saved} (mode 0600)")
+            return 0
+        if not sys.stdin.isatty():
+            print(
+                "[tri-config] Interactive masked key prompt requires a TTY.\n"
+                "[tri-config] Run `tri-config setup-dsh` in your terminal (or pipe via `--from-stdin`).",
+                file=sys.stderr,
+            )
+            return 2
+        ok = run_dsh_key_wizard(target, allow_skip=False)
+        return 0 if ok else 1
 
     if args.cmd == "reset":
         scope_path = get_scope_path(args.scope, Path(args.target))

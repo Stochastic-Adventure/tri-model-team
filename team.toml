@@ -11,6 +11,7 @@
 #   - "agy"    : Antigravity CLI (Gemini 4 Neon/Carbon/Hydrogen, or 3P models via agy)
 #   - "codex"  : Codex CLI (GPT family, e.g. gpt-6.2-astra)
 #   - "claude" : Claude Code CLI (Claude family, e.g. fable)
+#   - "dsh"    : DeepSeek Harness CLI (deepseek-v4-flash, deepseek-v4-pro; supports dsh_mode = native|code|both|minimal)
 
 [roles.orchestrator]
 provider = "agy"
@@ -38,7 +39,7 @@ banned_models = [
   "haiku",
   "mini",
   "nano",
-  "flash",
+  "agy:flash",
   "hydrogen",
   "terra",
   "luna",
@@ -63,3 +64,7 @@ tokens_weekly = 0
 [usage.soft_budgets.claude]
 usd_5h = 0.0
 usd_weekly = 0.0
+
+[usage.soft_budgets.dsh]
+tokens_5h = 0
+tokens_weekly = 0

@@ -7,7 +7,9 @@ import copy
 import json
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 import time
 import tomllib
 from datetime import datetime, timedelta, timezone
@@ -18,11 +20,13 @@ SKILL_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG_PATH = SKILL_DIR / "team.toml"
 USER_CONFIG_PATH = Path.home() / ".config" / "tri-model-team" / "team.toml"
 
-VALID_PROVIDERS = ("agy", "codex", "claude")
+VALID_PROVIDERS = ("agy", "codex", "claude", "dsh")
 BUILTIN_ROLES = ("orchestrator", "worker", "reviewer", "ui_designer")
 VALID_ROLES = BUILTIN_ROLES  # backwards-compatible alias
 VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
 VALID_MODES = ("write", "read-only", "restricted")
+VALID_DSH_MODES = ("native", "code", "both", "minimal")
+VALID_DSH_PERMISSION_MODES = ("read-only", "workspace-write", "danger-full-access")
 
 RESERVED_ROLE_NAMES = frozenset(
     {
@@ -31,6 +35,7 @@ RESERVED_ROLE_NAMES = frozenset(
         "show",
         "set",
         "set-usage",
+        "setup-dsh",
         "add",
         "remove",
         "reset",
@@ -106,13 +111,13 @@ def load_config(
             sources.append(str(path))
 
     # Apply environment variable overrides for all configured roles (built-in + custom):
-    # TRI_<ROLE_UPPER>_PROVIDER / MODEL / EFFORT
+    # TRI_<ROLE_UPPER>_PROVIDER / MODEL / EFFORT / DSH_MODE / DSH_PERMISSION_MODE
     roles = cfg.setdefault("roles", {})
     for role in get_all_roles(cfg):
         role_cfg = roles.setdefault(role, {})
         env_role = role.upper().replace("-", "_")
         prefix = f"TRI_{env_role}_"
-        for field in ("provider", "model", "effort"):
+        for field in ("provider", "model", "effort", "dsh_mode", "dsh_permission_mode"):
             val = os.environ.get(prefix + field.upper())
             if val is not None and val.strip() != "":
                 role_cfg[field] = val.strip()
@@ -151,15 +156,33 @@ def validate_custom_role_name(name: str) -> str | None:
     return None
 
 
-def match_banned_model(model: str | None, banned_models: list[str]) -> str | None:
-    """Return the matched banned pattern if `model` is banned, else None."""
+def match_banned_model(
+    model: str | None,
+    banned_models: list[str],
+    provider: str | None = None,
+) -> str | None:
+    """Return the matched banned pattern if `model` is banned, else None.
+
+    Supports optional `provider:pattern` prefixes (e.g. `agy:flash`) so a pattern
+    can be scoped to a specific provider while bare patterns match all providers.
+    """
     if not model or not banned_models:
         return None
     model_norm = model.strip().lower()
+    prov_norm = (provider or "").strip().lower()
     for pattern in banned_models:
         pat = pattern.strip().lower()
         if not pat:
             continue
+        if ":" in pat:
+            pat_prov, pat_body = pat.split(":", 1)
+            pat_prov = pat_prov.strip()
+            pat_body = pat_body.strip()
+            if not pat_body:
+                continue
+            if prov_norm and pat_prov != prov_norm:
+                continue
+            pat = pat_body
         regex = re.compile(rf"(?:^|[-_./\s]){re.escape(pat)}(?:$|[-_./\s])")
         if model_norm == pat or regex.search(model_norm):
             return pattern
@@ -382,8 +405,8 @@ def evaluate_usage_gate(
         else:
             details["live_note"] = f"Live agy usage check unavailable: {live.get('error')}"
 
-    elif provider == "codex":
-        budgets = cfg.get("usage", {}).get("soft_budgets", {}).get("codex", {})
+    elif provider in ("codex", "dsh"):
+        budgets = cfg.get("usage", {}).get("soft_budgets", {}).get(provider, {})
         for window, key in (("5h", "tokens_5h"), ("weekly", "tokens_weekly")):
             cap = float(budgets.get(key) or 0)
             used = float(p_ledger.get(key) or 0)
@@ -392,7 +415,7 @@ def evaluate_usage_gate(
                 details[f"remaining_{window}_pct"] = round(rem_pct, 1)
                 if rem_pct < threshold:
                     warnings.append(
-                        f"codex local {window} token budget is {rem_pct:.1f}% remaining "
+                        f"{provider} local {window} token budget is {rem_pct:.1f}% remaining "
                         f"({int(used):,}/{int(cap):,} tokens; < {threshold:.0f}% threshold)."
                     )
 
@@ -424,3 +447,190 @@ def detect_rate_limit(stdout: str, stderr: str) -> bool:
 
 def now_monotonic() -> float:
     return time.monotonic()
+
+
+# --- DeepSeek Harness (`dsh`) Helpers ---
+
+
+def resolve_dsh_home() -> Path:
+    raw = os.environ.get("DSH_HOME", "").strip()
+    if raw:
+        return Path(raw).expanduser().resolve()
+    return Path.home() / ".dsh"
+
+
+def dsh_credentials_path() -> Path:
+    return resolve_dsh_home() / ".credentials.yaml"
+
+
+def _yaml_has_key(path: Path, key_name: str) -> bool:
+    """Return True if a YAML key-value file defines a non-empty entry for `key_name`.
+
+    Never returns or logs the secret value itself.
+    """
+    if not path.is_file():
+        return False
+    pat = re.compile(rf"^\s*{re.escape(key_name)}\s*:\s*(.+?)\s*$")
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            m = pat.match(line)
+            if m:
+                raw_val = m.group(1).strip().strip("\"'")
+                if raw_val and raw_val.lower() not in ("null", "~"):
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def _dotenv_has_key(path: Path, key_name: str) -> bool:
+    """Return True if a .env file defines a non-empty entry for `key_name`."""
+    if not path.is_file():
+        return False
+    pat = re.compile(rf"^\s*(?:export\s+)?{re.escape(key_name)}\s*=\s*(.+?)\s*$")
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+            m = pat.match(line)
+            if m:
+                raw_val = m.group(1).strip().strip("\"'")
+                if raw_val:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def check_dsh_api_key_status(
+    cwd: Path | None = None,
+    key_name: str = "DEEPSEEK_API_KEY",
+) -> tuple[bool, str]:
+    """Check whether `DEEPSEEK_API_KEY` is configured across dsh's credential layers.
+
+    Mirrors `@deepseek-ai/dsh-credentials-local` precedence:
+      1. Inherited environment variable
+      2. $DSH_HOME/.credentials.yaml
+      3. <cwd>/.env
+      4. $DSH_HOME/.env
+
+    Returns (is_configured, source_description). Never returns or logs the key value.
+    """
+    if os.environ.get(key_name, "").strip():
+        return True, f"env ({key_name})"
+    cred_path = dsh_credentials_path()
+    if _yaml_has_key(cred_path, key_name):
+        return True, str(cred_path)
+    if cwd is not None:
+        cwd_env = Path(cwd).expanduser().resolve() / ".env"
+        if _dotenv_has_key(cwd_env, key_name):
+            return True, str(cwd_env)
+    home_env = resolve_dsh_home() / ".env"
+    if _dotenv_has_key(home_env, key_name):
+        return True, str(home_env)
+    return False, "not set"
+
+
+def save_dsh_api_key(api_key: str, key_name: str = "DEEPSEEK_API_KEY") -> Path:
+    """Atomically store `key_name` in `$DSH_HOME/.credentials.yaml` with `0600` perms.
+
+    Preserves any other existing entries/comments in the file. Matches the exact
+    format and owner-only permission requirement of `@deepseek-ai/dsh-credentials-local`.
+    """
+    cleaned = api_key.strip()
+    if not cleaned:
+        raise ValueError("API key must not be empty.")
+    if any(ch in cleaned for ch in ("\n", "\r", "\x00")):
+        raise ValueError("API key must be a single line without control characters.")
+
+    dsh_home = resolve_dsh_home()
+    dsh_home.mkdir(parents=True, exist_ok=True)
+    cred_path = dsh_home / ".credentials.yaml"
+
+    existing_lines: list[str] = []
+    if cred_path.is_file():
+        existing_lines = cred_path.read_text(encoding="utf-8").splitlines()
+
+    # JSON double-quoted string is valid YAML scalar and safely escapes quotes/backslashes.
+    entry_line = f"{key_name}: {json.dumps(cleaned)}"
+    key_re = re.compile(rf"^\s*{re.escape(key_name)}\s*:")
+    replaced = False
+    out_lines: list[str] = []
+    for line in existing_lines:
+        if not replaced and key_re.match(line):
+            out_lines.append(entry_line)
+            replaced = True
+        else:
+            out_lines.append(line)
+    if not replaced:
+        out_lines.append(entry_line)
+
+    content = "\n".join(out_lines).rstrip() + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".credentials-", suffix=".tmp", dir=str(dsh_home))
+    tmp_path = Path(tmp_name)
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(content)
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, cred_path)
+        os.chmod(cred_path, 0o600)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return cred_path
+
+
+def find_dsh_command() -> list[str]:
+    """Resolve the `dsh` launcher command.
+
+    Resolution order:
+      1. `dsh` on PATH
+      2. Cached npx binary under `~/.npm/_npx/*/node_modules/.bin/dsh` (newest first)
+      3. `npx --yes @deepseek-ai/dsh` if `npx` is on PATH
+      4. Literal `["dsh"]` fallback
+    """
+    direct = shutil.which("dsh")
+    if direct:
+        return [direct]
+
+    npx_root = Path.home() / ".npm" / "_npx"
+    if npx_root.is_dir():
+        candidates: list[tuple[float, Path]] = []
+        for bin_path in npx_root.glob("*/node_modules/.bin/dsh"):
+            if bin_path.is_file() and os.access(bin_path, os.X_OK):
+                try:
+                    mtime = bin_path.stat().st_mtime
+                except OSError:
+                    mtime = 0.0
+                candidates.append((mtime, bin_path))
+        if candidates:
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            return [str(candidates[0][1])]
+
+    npx_bin = shutil.which("npx")
+    if npx_bin:
+        return [npx_bin, "--yes", "@deepseek-ai/dsh"]
+
+    return ["dsh"]
+
+
+def map_effort_to_dsh(effort: str | None) -> str | None:
+    """Map tri-model-team effort levels to DeepSeek Harness `llm-deepseek` reasoningEffort.
+
+    `dsh-llm-deepseek` accepts strictly: "off" | "high" | "max".
+    """
+    if not effort:
+        return None
+    e = effort.strip().lower()
+    if e in ("off", "low"):
+        return "off"
+    if e in ("medium", "high"):
+        return "high"
+    if e in ("xhigh", "max"):
+        return "max"
+    return None
