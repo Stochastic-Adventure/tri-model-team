@@ -236,11 +236,18 @@ def build_dsh_patch_yaml(
 ) -> str:
     """Build a minimal Cordis `--patch` YAML overlay for `dsh --profile headless` (0.3.x+).
 
-    Note: Permission preset and approval policy are passed via native `--permission-mode`
-    and `--approval-policy` flags on `dsh --profile headless` rather than patching `approval`
-    directly, avoiding `@deepseek-ai/dsh-permission-presets` startup mismatch errors.
+    Note:
+    - Enables `credentials` (`@deepseek-ai/dsh-credentials-local`), which `dsh-headless`
+      disables by default in 0.3.x, so `dsh` natively resolves `~/.dsh/.credentials.yaml`
+      (with `DEEPSEEK_API_KEY` env var still taking top precedence).
+    - Permission preset and approval policy are passed via native `--permission-mode`
+      and `--approval-policy` flags on `dsh --profile headless` rather than patching `approval`
+      directly, avoiding `@deepseek-ai/dsh-permission-presets` startup mismatch errors.
     """
-    lines: list[str] = []
+    lines: list[str] = [
+        "- id: credentials",
+        "  disabled: false",
+    ]
     dsh_prov, dsh_mod = split_dsh_model(model)
     if dsh_mod:
         lines.extend(
