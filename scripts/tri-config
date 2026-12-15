@@ -52,7 +52,8 @@ PROVIDER_MODELS_FALLBACK: dict[str, list[tuple[str, str]]] = {
     ],
     "codex": [
         ("", "(cli default)"),
-        ("gpt-6.2-astra", "GPT 6.2 Astra (top-tier)"),
+        ("gpt-6.3-astra", "GPT 6.3 Astra (top-tier, Codex >= 0.177.1)"),
+        ("gpt-6.2-astra", "GPT 6.2 Astra"),
         ("gpt-6.2-sol", "GPT 6.2 Sol"),
         ("gpt-6.2-terra", "GPT 6.2 Terra"),
         ("gpt-6.2-luna", "GPT 6.2 Luna"),
@@ -66,7 +67,8 @@ PROVIDER_MODELS_FALLBACK: dict[str, list[tuple[str, str]]] = {
     ],
     "dsh": [
         ("", "(cli default — deepseek-v4-flash)"),
-        ("deepseek-v4-flash", "DeepSeek-V4-Flash (V4.1-Flash-1214, 1M ctx, parallel tools)"),
+        ("deepseek-flash", "DeepSeek Flash (canonical API ID -> V4.1-Flash-1214, 1M ctx)"),
+        ("deepseek-v4-flash", "DeepSeek-V4-Flash (legacy alias -> V4.1-Flash-1214)"),
         ("deepseek-v4-pro", "DeepSeek-V4-Pro (1M ctx)"),
     ],
 }
@@ -81,9 +83,9 @@ DSH_MODE_OPTIONS: list[tuple[str, str]] = [
 
 PROVIDER_MENU_OPTIONS: list[tuple[str, str, bool]] = [
     ("agy", "agy    — Antigravity (Gemini 4 Neon / Carbon / Hydrogen)", False),
-    ("codex", "codex  — Codex CLI (GPT 6.2 Astra / etc.)", False),
+    ("codex", "codex  — Codex CLI (GPT 6.3 Astra / etc.)", False),
     ("claude", "claude — Claude Code CLI (Fable / etc.)", False),
-    ("dsh", "dsh    — DeepSeek Harness (deepseek-v4-flash / deepseek-v4-pro)", False),
+    ("dsh", "dsh    — DeepSeek Harness (deepseek-flash / deepseek-v4-pro)", False),
 ]
 
 EFFORT_OPTIONS: list[tuple[str, str]] = [
