@@ -482,6 +482,8 @@ def dispatch_cli(
                 if skip_git_repo_check:
                     cmd.append("--skip-git-repo-check")
                 cmd += ["--json", "-o", str(tmp_out), "-"]
+            if system_guard and not resume:
+                prompt = f"{system_guard}\n\n{prompt}"
 
         elif provider == "claude":
             perm_mode = "plan" if read_only else "acceptEdits"
@@ -516,7 +518,7 @@ def dispatch_cli(
                 cmd += ["--resume", resume]
             for d in add_dirs or []:
                 cmd += ["--add-dir", str(Path(d).expanduser().resolve())]
-            if system_guard:
+            if system_guard and not resume:
                 prompt = f"{system_guard}\n\n{prompt}"
             cmd += ["-p", prompt]
             use_stdin = False
@@ -543,7 +545,7 @@ def dispatch_cli(
                 tmp_dsh_patch = Path(tf.name)
                 tf.write(dsh_patch_text.encode("utf-8"))
 
-            if system_guard:
+            if system_guard and not resume:
                 prompt = f"{system_guard}\n\n{prompt}"
             task_arg = clamp_utf8_arg(prompt)
 
@@ -815,8 +817,8 @@ def main() -> int:
             if hit:
                 print(
                     f"[tri-run] BLOCKED: model '{model}' matches banned reviewer pattern '{hit}'.\n"
-                    f"[tri-run] Choose a top-tier reviewer model (e.g. claude/fable, codex/gpt-6.2-astra, "
-                    f"agy/gemini-4-neon-high, agy/gemini-4-carbon-high, dsh/deepseek-v4-flash, dsh/deepseek-v4-pro) "
+                    f"[tri-run] Choose a top-tier reviewer model (e.g. claude/fable, codex/gpt-6.3-astra, "
+                    f"agy/gemini-4-neon-high, agy/gemini-4-carbon-high, dsh/deepseek-flash, dsh/deepseek-v4-pro) "
                     f"or pass --allow-banned to override.",
                     file=sys.stderr,
                 )
