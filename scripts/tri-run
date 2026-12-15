@@ -504,10 +504,13 @@ def dispatch_cli(
 
         elif provider == "agy":
             mode = "plan" if read_only else "accept-edits"
-            cmd = ["agy", "-p", "--mode", mode, "--output-format", "json", "--sandbox"]
+            cmd = ["agy", "--mode", mode, "--output-format", "json", "--sandbox"]
             if model:
                 cmd += ["--model", model]
-            if effort:
+            # agy model IDs like gemini-4-carbon-high already encode effort; passing a
+            # conflicting --effort flag (e.g. inherited from another provider) causes agy to error.
+            model_has_effort = bool(model and re.search(r"-(low|medium|high|xhigh|max)$", model.lower()))
+            if effort and not model_has_effort:
                 cmd += ["--effort", effort]
             if resume:
                 cmd += ["--resume", resume]
@@ -515,6 +518,8 @@ def dispatch_cli(
                 cmd += ["--add-dir", str(Path(d).expanduser().resolve())]
             if system_guard:
                 prompt = f"{system_guard}\n\n{prompt}"
+            cmd += ["-p", prompt]
+            use_stdin = False
 
         elif provider == "dsh":
             dsh_prov, _ = split_dsh_model(model)
@@ -573,7 +578,7 @@ def dispatch_cli(
                     f"[tri-run] env: DSH_PERMISSION_MODE={dsh_env_notes['DSH_PERMISSION_MODE']} "
                     f"DSH_TOOLS_MODE={dsh_env_notes['DSH_TOOLS_MODE']}"
                 )
-            display_cmd = cmd[:-1] + ["<prompt>"] if provider == "dsh" else cmd
+            display_cmd = cmd[:-1] + ["<prompt>"] if provider in ("agy", "dsh") else cmd
             print(f"[tri-run] cmd: {shlex.join(display_cmd)}")
             if dsh_patch_text:
                 print("[tri-run] --- generated dsh patch ---")
