@@ -7,6 +7,8 @@ Usage:
   tri-config add --role NAME ...     Add a new custom role (e.g. security_auditor, docs_writer)
   tri-config remove --role NAME      Remove a custom role (built-in roles are protected)
   tri-config set --role R ...        Set provider/model/effort/dsh-mode on any role
+  tri-config load <file|->           Load/port a preset TOML file (aliases: load-toml, import)
+  tri-config export [-o file]        Export current config as portable TOML
   tri-config setup-dsh [--check]     Paste and save DEEPSEEK_API_KEY into ~/.dsh/.credentials.yaml (0600)
   tri-config set-usage ...           Update usage threshold / soft budgets
   tri-config reset [--scope ...]     Remove override file to restore defaults
@@ -19,6 +21,7 @@ import argparse
 import getpass
 import json
 import os
+import re
 import subprocess
 import sys
 import tomllib
@@ -183,6 +186,150 @@ def dump_toml(data: dict[str, Any]) -> str:
 def save_toml_file(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(dump_toml(data), encoding="utf-8")
+
+
+SECRET_KEY_RE = re.compile(
+    r"(^|_|-)(api[_-]?key|secret|token|password|credential)(s)?$",
+    re.IGNORECASE,
+)
+
+
+def _find_secret_keys(obj: Any, prefix: str = "") -> list[str]:
+    hits: list[str] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            full = f"{prefix}.{k}" if prefix else str(k)
+            if SECRET_KEY_RE.search(str(k)):
+                hits.append(full)
+            hits.extend(_find_secret_keys(v, full))
+    return hits
+
+
+def validate_toml_config(
+    data: dict[str, Any],
+    base_cfg: dict[str, Any],
+    *,
+    allow_banned: bool = False,
+) -> tuple[list[str], int]:
+    """Validate a parsed preset TOML dict before writing it as team.toml.
+
+    Returns (errors, exit_code). `exit_code` is 0 when `errors` is empty,
+    `tc.EXIT_BANNED_MODEL` (21) when blocked by a banned model, or 2 on schema error.
+    """
+    errors: list[str] = []
+    exit_code = 2
+
+    if not isinstance(data, dict) or not data:
+        return ["Preset TOML is empty (must contain at least [roles.*] or [usage])."], 2
+
+    unknown_top = [k for k in data if k not in ("roles", "usage")]
+    if unknown_top:
+        errors.append(f"Unknown top-level section(s): {', '.join(unknown_top)} (allowed: roles, usage).")
+
+    secret_hits = _find_secret_keys(data)
+    if secret_hits:
+        errors.append(
+            f"Refusing to import secret-looking key(s) into team.toml: {', '.join(secret_hits)}. "
+            "Store API keys via `tri-config setup-dsh` or CLI auth instead."
+        )
+
+    roles = data.get("roles")
+    if roles is not None:
+        if not isinstance(roles, dict):
+            errors.append("[roles] must be a table.")
+        else:
+            for rname, rc in roles.items():
+                if rname not in tc.BUILTIN_ROLES:
+                    err = tc.validate_custom_role_name(rname)
+                    if err:
+                        errors.append(f"[roles.{rname}]: {err}")
+                        continue
+                if not isinstance(rc, dict):
+                    errors.append(f"[roles.{rname}] must be a table.")
+                    continue
+                prov = rc.get("provider")
+                if prov is not None and prov not in tc.VALID_PROVIDERS:
+                    errors.append(
+                        f"[roles.{rname}].provider='{prov}' is invalid (allowed: {', '.join(tc.VALID_PROVIDERS)})."
+                    )
+                eff = rc.get("effort")
+                if eff is not None and eff != "" and eff not in tc.VALID_EFFORTS:
+                    errors.append(
+                        f"[roles.{rname}].effort='{eff}' is invalid (allowed: {', '.join(tc.VALID_EFFORTS)})."
+                    )
+                mode = rc.get("mode")
+                if mode is not None and mode not in tc.VALID_MODES:
+                    errors.append(
+                        f"[roles.{rname}].mode='{mode}' is invalid (allowed: {', '.join(tc.VALID_MODES)})."
+                    )
+                dsh_mode = rc.get("dsh_mode")
+                if dsh_mode is not None and dsh_mode != "" and dsh_mode not in tc.VALID_DSH_MODES:
+                    errors.append(
+                        f"[roles.{rname}].dsh_mode='{dsh_mode}' is invalid "
+                        f"(allowed: {', '.join(tc.VALID_DSH_MODES)})."
+                    )
+                dsh_perm = rc.get("dsh_permission_mode")
+                if dsh_perm is not None and dsh_perm != "" and dsh_perm not in tc.VALID_DSH_PERMISSION_MODES:
+                    errors.append(
+                        f"[roles.{rname}].dsh_permission_mode='{dsh_perm}' is invalid "
+                        f"(allowed: {', '.join(tc.VALID_DSH_PERMISSION_MODES)})."
+                    )
+                if not allow_banned:
+                    base_role = base_cfg.get("roles", {}).get(rname, {})
+                    eff_prov = prov or base_role.get("provider")
+                    eff_model = rc.get("model")
+                    banned = list(rc.get("banned_models", base_role.get("banned_models", [])))
+                    if eff_model and banned:
+                        hit = tc.match_banned_model(str(eff_model), banned, provider=eff_prov)
+                        if hit:
+                            errors.append(
+                                f"[roles.{rname}].model='{eff_model}' matches banned pattern '{hit}' "
+                                "(pass --allow-banned to override)."
+                            )
+                            exit_code = tc.EXIT_BANNED_MODEL
+
+    usage = data.get("usage")
+    if usage is not None:
+        if not isinstance(usage, dict):
+            errors.append("[usage] must be a table.")
+        else:
+            min_pct = usage.get("min_remaining_pct")
+            if min_pct is not None:
+                if not isinstance(min_pct, (int, float)) or isinstance(min_pct, bool) or not (0 <= min_pct <= 100):
+                    errors.append("[usage].min_remaining_pct must be a number between 0 and 100.")
+            soft = usage.get("soft_budgets")
+            if soft is not None:
+                if not isinstance(soft, dict):
+                    errors.append("[usage.soft_budgets] must be a table.")
+                else:
+                    for prov_name in soft:
+                        if prov_name not in tc.VALID_PROVIDERS:
+                            errors.append(
+                                f"[usage.soft_budgets.{prov_name}]: unknown provider "
+                                f"(allowed: {', '.join(tc.VALID_PROVIDERS)})."
+                            )
+
+    return errors, (0 if not errors else exit_code)
+
+
+def read_preset_toml(source: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Read and parse TOML from a file path or '-' (stdin). Returns (data, error)."""
+    try:
+        if source == "-":
+            raw = sys.stdin.read()
+        else:
+            p = Path(source).expanduser().resolve()
+            if not p.is_file():
+                return None, f"Preset TOML file not found: {p}"
+            raw = p.read_text(encoding="utf-8")
+    except OSError as exc:
+        return None, f"Failed to read '{source}': {exc}"
+
+    try:
+        data = tomllib.loads(raw)
+    except tomllib.TOMLDecodeError as exc:
+        return None, f"Invalid TOML syntax: {exc}"
+    return data, None
 
 
 # --- Interactive TTY Arrow-Key Menu (Zero External Deps) ---
@@ -383,6 +530,7 @@ def run_tui(target_dir: Path, initial_scope: str) -> int:
             menu_opts.extend(
                 [
                     ("dsh_key", f"DeepSeek API key  {dsh_key_label}", False),
+                    ("load_toml", "Load preset TOML  import roles/settings from a .toml file", False),
                     ("usage", f"usage gate        pause below {usage.get('min_remaining_pct', 10)}% remaining", False),
                     ("scope", f"target scope      {scope} ({scope_path})", False),
                     ("save", f"Save & exit{' *unsaved changes*' if dirty else ''}", False),
@@ -503,6 +651,37 @@ def run_tui(target_dir: Path, initial_scope: str) -> int:
 
             if choice == "dsh_key":
                 run_dsh_key_wizard(target_dir, allow_skip=True)
+                continue
+
+            if choice == "load_toml":
+                src_path = prompt_text("Path to preset TOML file (Enter to cancel)", default="")
+                if not src_path:
+                    continue
+                parsed, err = read_preset_toml(src_path)
+                if err or parsed is None:
+                    print(f"{RED}│  {err}{RESET}")
+                    continue
+                errs, _ = validate_toml_config(parsed, merged_cfg)
+                if errs:
+                    for e in errs:
+                        print(f"{RED}│  {e}{RESET}")
+                    continue
+                apply_mode = select_menu(
+                    "How should this preset TOML be applied?",
+                    [
+                        ("replace", "replace — replace current override file with this preset", False),
+                        ("merge", "merge   — deep-merge preset on top of current overrides", False),
+                    ],
+                )
+                if apply_mode is None:
+                    continue
+                if apply_mode == "merge":
+                    override_data = tc.deep_merge(override_data, parsed)
+                else:
+                    override_data = parsed
+                dirty = True
+                role_names = ", ".join(parsed.get("roles", {}).keys()) or "(usage only)"
+                print(f"{GREEN}◇  Loaded preset TOML ({apply_mode}): {role_names} — choose 'Save & exit' to persist{RESET}")
                 continue
 
             if choice == "usage":
@@ -751,6 +930,35 @@ def parse_args() -> argparse.Namespace:
     s_dsh.add_argument("--from-stdin", action="store_true", help="Read DEEPSEEK_API_KEY from stdin without interactive prompt.")
     s_dsh.add_argument("--target", default=".", help="Optional workspace directory for .env fallback check.")
 
+    s_load = sub.add_parser(
+        "load",
+        aliases=("load-toml", "import"),
+        help="Load and validate a preset TOML file into global or repo team.toml.",
+    )
+    s_load.add_argument("file", help="Path to preset .toml file (or '-' to read TOML from stdin).")
+    s_load.add_argument(
+        "--merge",
+        action="store_true",
+        help="Deep-merge preset onto existing overrides instead of replacing the target file.",
+    )
+    s_load.add_argument("--allow-banned", action="store_true", help="Allow loading a banned reviewer model.")
+    s_load.add_argument("--dry-run", action="store_true", help="Validate and preview resulting TOML without writing.")
+    s_load.add_argument("--scope", choices=("global", "repo"), default="global")
+    s_load.add_argument("--target", default=".")
+
+    s_exp = sub.add_parser(
+        "export",
+        help="Export current config as portable, secret-free TOML.",
+    )
+    s_exp.add_argument(
+        "--scope",
+        choices=("global", "repo", "effective"),
+        default="global",
+        help="Which config to export: global override (default), repo override, or full effective config.",
+    )
+    s_exp.add_argument("--target", default=".", help="Repo directory for repo/effective scope.")
+    s_exp.add_argument("-o", "--output", help="Optional file path to write the exported TOML.")
+
     s_reset = sub.add_parser("reset", help="Delete the override file to restore skill defaults.")
     s_reset.add_argument("--scope", choices=("global", "repo"), default="global")
     s_reset.add_argument("--target", default=".")
@@ -986,6 +1194,69 @@ def main() -> int:
             return 2
         ok = run_dsh_key_wizard(target, allow_skip=False)
         return 0 if ok else 1
+
+    if args.cmd in ("load", "load-toml", "import"):
+        target = Path(args.target)
+        scope_path = get_scope_path(args.scope, target)
+        parsed, err = read_preset_toml(args.file)
+        if err or parsed is None:
+            print(f"[tri-config] Error: {err}", file=sys.stderr)
+            return 2
+
+        base_cfg, _ = tc.load_config(target_dir=target)
+        errs, code = validate_toml_config(parsed, base_cfg, allow_banned=args.allow_banned)
+        if errs:
+            for e in errs:
+                print(f"[tri-config] Error: {e}", file=sys.stderr)
+            return code
+
+        if args.merge:
+            existing = load_toml_file(scope_path)
+            final_data = tc.deep_merge(existing, parsed)
+        else:
+            final_data = parsed
+
+        if args.dry_run:
+            mode_lbl = "merge" if args.merge else "replace"
+            print(f"[tri-config] dry-run ({mode_lbl}) -> {scope_path}")
+            print(dump_toml(final_data), end="")
+            return 0
+
+        save_toml_file(scope_path, final_data)
+        updated_cfg, _ = tc.load_config(target_dir=target)
+        mode_lbl = "Merged" if args.merge else "Loaded"
+        loaded_roles = list(parsed.get("roles", {}).keys())
+        print(f"[tri-config] {mode_lbl} preset TOML into {scope_path} ({len(loaded_roles)} role(s): {', '.join(loaded_roles) or 'usage only'})")
+        for role in loaded_roles:
+            rc = updated_cfg.get("roles", {}).get(role, {})
+            dsh_tag = f" | dsh_mode={rc.get('dsh_mode') or 'native'}" if rc.get("provider") == "dsh" else ""
+            print(
+                f"  {role:16s}: provider={rc.get('provider')} | "
+                f"model={rc.get('model') or '(cli default)'} | "
+                f"effort={rc.get('effort') or '(cli default)'}{dsh_tag}"
+            )
+        return 0
+
+    if args.cmd == "export":
+        target = Path(args.target)
+        if args.scope == "effective":
+            data, _ = tc.load_config(target_dir=target)
+        else:
+            scope_path = get_scope_path(args.scope, target)
+            if not scope_path.is_file():
+                print(f"[tri-config] No {args.scope} override file at {scope_path}. Use `--scope effective` to export defaults.", file=sys.stderr)
+                return 2
+            data = load_toml_file(scope_path)
+
+        toml_text = dump_toml(data)
+        if args.output:
+            out_path = Path(args.output).expanduser().resolve()
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            out_path.write_text(toml_text, encoding="utf-8")
+            print(f"[tri-config] Exported {args.scope} config to {out_path}")
+        else:
+            print(toml_text, end="")
+        return 0
 
     if args.cmd == "reset":
         scope_path = get_scope_path(args.scope, Path(args.target))

@@ -16,7 +16,7 @@ description: >-
 # Tri-Model Engineering Team (Configurable 4-Role Orchestration)
 
 Scripts live in this skill's `scripts/` directory:
-- `scripts/tri-config` — interactive arrow-key TUI (for terminal, including DeepSeek API key paste wizard) & non-interactive `add`/`remove`/`set`/`setup-dsh`/`show`/`reset`/`install-bins` CLI (for `agy` chat)
+- `scripts/tri-config` — interactive arrow-key TUI (for terminal, including DeepSeek API key paste wizard & TOML preset loader) & non-interactive `add`/`remove`/`set`/`load`/`export`/`setup-dsh`/`show`/`reset`/`install-bins` CLI (for `agy` chat)
 - `scripts/tri-run` — unified multi-role dispatcher (`config`, `orchestrator`, `worker`, `reviewer`, `ui_designer`, plus any custom role via `tri-run <custom_role>` or `tri-run role <custom_role>`)
 - `scripts/tri-usage` — live `agy` quota check + local rolling 5h/7d usage ledger (`status`, `check`) for all built-in and custom roles
 - Legacy direct wrappers (`scripts/codex-worker`, `scripts/codex-review`, `scripts/claude-ui`) remain available for compatibility, but prefer `scripts/tri-run`.
@@ -58,6 +58,13 @@ Defaults live in [team.toml](./team.toml) and can be overridden globally (`~/.co
   ```bash
   tri-config setup-dsh          # masked terminal prompt -> ~/.dsh/.credentials.yaml (0600)
   tri-config setup-dsh --check  # verify key presence without ever printing secrets
+  ```
+- **Port / share a preset TOML across machines:**
+  ```bash
+  tri-config export -o my-team.toml                  # export secret-free global overrides
+  tri-config load my-team.toml                       # validate & apply preset (aliases: load-toml, import)
+  tri-config load my-team.toml --merge --scope repo  # merge preset into repo-local config
+  cat my-team.toml | tri-config load -               # load directly from stdin
   ```
 - **Inside `agy` chat** (no interactive TTY attached to tool calls): whenever the user asks to configure or change the team setup, use `ask_question` to let them pick **Role → Provider → Model → Effort → (if `dsh`, `dsh_mode`) → Scope (`global` / `repo`)**, then persist with:
   ```bash
