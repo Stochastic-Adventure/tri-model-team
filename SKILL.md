@@ -1,20 +1,22 @@
 ---
 name: tri-model-team
 description: >-
-  Orchestrate a configurable 4-role multi-model software engineering team
-  (Orchestrator, Worker, Reviewer, UI Designer) across Gemini (agy), Codex (GPT),
-  and Claude Code. Includes pre-flight usage/quota checks, local usage ledger
-  tracking, strict orchestrator no-self-edit separation, reviewer low-tier model
-  ban lists, and hot-swappable per-role models via team.toml, env vars, or chat.
-  Use when the user asks for multi-model collaboration, invokes Codex/Claude/Gemini
-  sub-roles, starts a non-trivial feature/refactor needing implementation + review,
-  or asks for frontend UI/visual polish.
+  Orchestrate a configurable multi-role software engineering team
+  (Orchestrator, Worker, Reviewer, UI Designer, plus custom roles) across Gemini
+  (agy), Codex (GPT), Claude Code, and DeepSeek Harness (dsh). Includes pre-flight
+  usage/quota checks, local usage ledger tracking, strict orchestrator no-self-edit
+  separation, reviewer low-tier model ban lists, customizable DeepSeek Harness
+  operation modes (native/code/both/minimal), and hot-swappable per-role models
+  via team.toml, env vars, or chat. Use when the user asks for multi-model
+  collaboration, invokes Codex/Claude/Gemini/DeepSeek sub-roles, starts a
+  non-trivial feature/refactor needing implementation + review, or asks for
+  frontend UI/visual polish.
 ---
 
 # Tri-Model Engineering Team (Configurable 4-Role Orchestration)
 
 Scripts live in this skill's `scripts/` directory:
-- `scripts/tri-config` — interactive arrow-key TUI (for terminal) & non-interactive `add`/`remove`/`set`/`show`/`reset`/`install-bins` CLI (for `agy` chat)
+- `scripts/tri-config` — interactive arrow-key TUI (for terminal, including DeepSeek API key paste wizard) & non-interactive `add`/`remove`/`set`/`setup-dsh`/`show`/`reset`/`install-bins` CLI (for `agy` chat)
 - `scripts/tri-run` — unified multi-role dispatcher (`config`, `orchestrator`, `worker`, `reviewer`, `ui_designer`, plus any custom role via `tri-run <custom_role>` or `tri-run role <custom_role>`)
 - `scripts/tri-usage` — live `agy` quota check + local rolling 5h/7d usage ledger (`status`, `check`) for all built-in and custom roles
 - Legacy direct wrappers (`scripts/codex-worker`, `scripts/codex-review`, `scripts/claude-ui`) remain available for compatibility, but prefer `scripts/tri-run`.
@@ -32,7 +34,7 @@ Before dispatching any non-trivial task, run the pre-flight usage check:
 ```
 
 - `agy` (Gemini) checks **live** 5-hour and weekly remaining quota via `agy usage --json`.
-- `codex` and `claude` check the local rolling 5h/7d usage ledger (`~/.local/state/tri-model-team/usage.jsonl`) against configured soft budgets and recent rate-limit events.
+- `codex`, `claude`, and `dsh` check the local rolling 5h/7d usage ledger (`~/.local/state/tri-model-team/usage.jsonl`) against configured soft budgets and recent rate-limit events.
 - **On exit code `10` (`LOW_QUOTA`, < 10% remaining) or exit code `11` (`RATE_LIMITED` mid-run)**:
   **STOP immediately.** Report the remaining quota / reset time to the user and ask which alternative provider/model they want to swap that role to (or whether to proceed with `--skip-usage-check`).
 
@@ -40,25 +42,32 @@ Before dispatching any non-trivial task, run the pre-flight usage check:
 
 ## 1. Configurable 4-Role Division of Labor
 
-Defaults live in [team.toml](./team.toml) and can be overridden globally (`~/.config/tri-model-team/team.toml`), per-repo (`<repo>/.agents/tri-model-team.toml`), via env vars (`TRI_<ROLE>_PROVIDER`, `TRI_<ROLE>_MODEL`, `TRI_<ROLE>_EFFORT`), or per-call CLI flags (`--provider`, `--model`, `--effort`).
+Defaults live in [team.toml](./team.toml) and can be overridden globally (`~/.config/tri-model-team/team.toml`), per-repo (`<repo>/.agents/tri-model-team.toml`), via env vars (`TRI_<ROLE>_PROVIDER`, `TRI_<ROLE>_MODEL`, `TRI_<ROLE>_EFFORT`, `TRI_<ROLE>_DSH_MODE`), or per-call CLI flags (`--provider`, `--model`, `--effort`, `--dsh-mode`, `--dsh-permission-mode`, `--dsh-patch`).
 
 | Role | Default Provider / Model | Owns | Hard Rules |
 |---|---|---|---|
 | **1. Orchestrator** | `agy` (Gemini) | Thinking, clarifying requirements, codebase research (`file:line`), planning, running tests, diff inspection, communicating with the user | **`can_edit_code = false` by default**: do **NOT** write or edit application code yourself. Delegate all code edits to `worker` and all UI edits to `ui_designer` unless the user explicitly asks you to edit directly. |
-| **2. Worker** | `codex` (GPT) | Writing and modifying backend, algorithm, logic, data, and test code; deep read-only investigations (`--read-only`) | Always dispatch via `tri-run worker`; hot-swappable to `agy` (Gemini) or `claude` on user request. |
-| **3. Reviewer** | `claude` (`fable`) | Strict, pragmatic read-only code review (BLOCKER vs SUGGESTION) | **1 round by default**; Round 2 only if Round 1 had BLOCKERs or user asks (hard cap: 2). **Banned models enforced in code** (exit `21`): `opus-5-5`, `opus-5.5`, `opus`, `sonnet`, `haiku`, `mini`, `nano`, `flash`, `hydrogen`, `terra`, `luna`, `sol` (for GPT use `astra`; for Claude use `fable`; for Gemini use `neon`/`carbon`). |
-| **4. UI Designer** | `claude` (`--restricted`) | Frontend UI components, visual hierarchy, typography, CSS/layout, motion | Strictly UI/presentational files only (`--restricted`, no shell/Bash). Coordinator audits `git_status` and trims verbose UI copy. Hot-swappable to `agy` or `codex`. |
+| **2. Worker** | `codex` (GPT) | Writing and modifying backend, algorithm, logic, data, and test code; deep read-only investigations (`--read-only`) | Always dispatch via `tri-run worker`; hot-swappable to `agy` (Gemini), `claude`, or `dsh` (DeepSeek) on user request. |
+| **3. Reviewer** | `claude` (`fable`) | Strict, pragmatic read-only code review (BLOCKER vs SUGGESTION) | **1 round by default**; Round 2 only if Round 1 had BLOCKERs or user asks (hard cap: 2). **Banned models enforced in code** (exit `21`): `opus-5-5`, `opus-5.5`, `opus`, `sonnet`, `haiku`, `mini`, `nano`, `agy:flash`, `hydrogen`, `terra`, `luna`, `sol` (for GPT use `astra`; for Claude use `fable`; for Gemini use `neon`/`carbon`; for DeepSeek use `deepseek-v4-flash`/`deepseek-v4-pro`). |
+| **4. UI Designer** | `claude` (`--restricted`) | Frontend UI components, visual hierarchy, typography, CSS/layout, motion | Strictly UI/presentational files only (`--restricted`, no shell/Bash). Coordinator audits `git_status` and trims verbose UI copy. Hot-swappable to `agy`, `codex`, or `dsh`. |
 
 ### Interactive Configuration (Terminal TUI vs. Inside `agy` Chat)
 
-- **In a regular terminal**: run `tri-config` (or `<skill_dir>/scripts/tri-config`) for an interactive arrow-key TUI (like `npx skills`) to pick **provider, model, and effort** (`low|medium|high|xhigh|max`) for each role and save to global or repo config.
-- **Inside `agy` chat** (no interactive TTY attached to tool calls): whenever the user asks to configure or change the team setup, use `ask_question` to let them pick **Role → Provider → Model → Effort → Scope (`global` / `repo`)**, then persist with:
+- **In a regular terminal**: run `tri-config` (or `<skill_dir>/scripts/tri-config`) for an interactive arrow-key TUI (like `npx skills`) to pick **provider, model, effort, and `dsh_mode`** (`native|code|both|minimal`), paste your **DeepSeek API key** securely into `~/.dsh/.credentials.yaml` (`0600`), and save to global or repo config.
+- **DeepSeek Harness (`dsh`) quick setup** (after `npx skills add` / `npx skills update`):
+  ```bash
+  tri-config setup-dsh          # masked terminal prompt -> ~/.dsh/.credentials.yaml (0600)
+  tri-config setup-dsh --check  # verify key presence without ever printing secrets
+  ```
+- **Inside `agy` chat** (no interactive TTY attached to tool calls): whenever the user asks to configure or change the team setup, use `ask_question` to let them pick **Role → Provider → Model → Effort → (if `dsh`, `dsh_mode`) → Scope (`global` / `repo`)**, then persist with:
   ```bash
   <skill_dir>/scripts/tri-config set \
     --role <orchestrator|worker|reviewer|ui_designer> \
-    --provider <agy|codex|claude> --model <model|default> \
-    --effort <default|low|medium|high|xhigh|max> --scope <global|repo>
+    --provider <agy|codex|claude|dsh> --model <model|default> \
+    --effort <default|low|medium|high|xhigh|max> \
+    [--dsh-mode <native|code|both|minimal>] --scope <global|repo>
   ```
+  Never ask the user to paste an API key into chat — instruct them to run `tri-config setup-dsh` in their own terminal (or export `DEEPSEEK_API_KEY`).
 
 ### Adding & Managing Custom Roles
 
@@ -81,6 +90,8 @@ You can add unlimited custom roles beyond the 4 defaults (e.g. `security_auditor
 
 When the user asks to swap a role in chat (for one task or the whole session), translate directly into `tri-run` flags and keep passing them for the rest of the session:
 - *"Use Gemini Carbon high as worker"* → `tri-run worker --provider agy --model gemini-4-carbon-high --effort high <dir> "<task>"`
+- *"Have DeepSeek do a read-only walkthrough in Code Mode"* → `tri-run worker --provider dsh --model deepseek-v4-flash --dsh-mode code --read-only <repo> "<task>"`
+- *"Switch reviewer to DeepSeek Pro"* → `tri-run reviewer --provider dsh --model deepseek-v4-pro --dsh-mode native <repo>`
 - *"Switch reviewer to Gemini Carbon"* → `tri-run reviewer --provider agy --model gemini-4-carbon-high --effort high <repo>`
 - *"Switch reviewer to Codex Astra xhigh"* → `tri-run reviewer --provider codex --model gpt-6.2-astra --effort xhigh <repo>`
 - *"Switch orchestrator to Claude Fable"* → inform the user of the exact launch command via `tri-run orchestrator --provider claude --model fable` (or `/model` inside `agy`), since the active top-level orchestrator is the session host itself.
@@ -139,6 +150,6 @@ Before committing or finishing any substantial change:
 
 - **Evidence over claims**: cite verified `file:line` references and actual command output.
 - **Turn real bugs into guardrails**: add a type check, lint rule, or unit test when a bug is caught.
-- **Never inspect credential files** (`~/.codex/*`, `~/.claude/*`, `~/.gemini/*` auth/token files) and never run interactive logins inside non-interactive calls. On auth errors, stop and ask the user to run `codex login` or `claude auth` in their own terminal.
+- **Never inspect credential files** (`~/.codex/*`, `~/.claude/*`, `~/.gemini/*`, `~/.dsh/.credentials.yaml` auth/token files) and never run interactive logins inside non-interactive calls. On auth errors, stop and ask the user to run `codex login`, `claude auth`, or `tri-config setup-dsh` in their own terminal.
 - **Usage report on demand**: run `tri-usage status` whenever the user asks about remaining quota or model spend.
 - **Pull-request workflow**: never blind-push directly to `main`. Create a feature branch, commit, push the branch, and open a PR (`gh pr create`) for user review.
