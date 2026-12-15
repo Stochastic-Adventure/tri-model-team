@@ -93,6 +93,11 @@ tri-run security_auditor /path/to/repo "Audit auth and session handling"
 # Remove a custom role
 tri-config remove --role security_auditor
 
+# Export / load a portable preset TOML across machines (validated; rejects accidental secrets)
+tri-config export -o my-team.toml
+tri-config load my-team.toml                       # aliases: load-toml, import (or '-' for stdin)
+tri-config load my-team.toml --merge --scope repo  # merge into <repo>/.agents/tri-model-team.toml
+
 tri-config set-usage --min-pct 10
 tri-config show
 ```
