@@ -71,7 +71,7 @@ Defaults live in [team.toml](./team.toml) and can be overridden globally (`~/.co
   <skill_dir>/scripts/tri-config set \
     --role <orchestrator|worker|reviewer|ui_designer> \
     --provider <agy|codex|claude|dsh> --model <model|default> \
-    --effort <default|low|medium|high|xhigh|max> \
+    --effort <default|low|medium|high|xhigh|max|persistent> \
     [--dsh-mode <native|code|both|minimal>] --scope <global|repo>
   ```
   Never ask the user to paste an API key into chat — instruct them to run `tri-config setup-dsh` in their own terminal (or export `DEEPSEEK_API_KEY`).
@@ -97,6 +97,7 @@ You can add unlimited custom roles beyond the 4 defaults (e.g. `security_auditor
 
 When the user asks to swap a role in chat (for one task or the whole session), translate directly into `tri-run` flags and keep passing them for the rest of the session:
 - *"Use Gemini Carbon high as worker"* → `tri-run worker --provider agy --model gemini-4-carbon-high --effort high <dir> "<task>"`
+- *"Run qa-worker in persistent mode on this task"* → `tri-run qa-worker --effort persistent <dir> "OUTCOME: ... DONE WHEN: <test command passes>. BUDGET: stop at 2h or when done. NEVER SUBSTITUTE."` *(Codex / `gpt-6.3-astra` only; run in background and always include measurable `DONE WHEN:` + `BUDGET:` stop conditions)*
 - *"Have DeepSeek do a read-only walkthrough in Code Mode"* → `tri-run worker --provider dsh --model deepseek-v4-flash --dsh-mode code --read-only <repo> "<task>"`
 - *"Switch reviewer to DeepSeek Pro"* → `tri-run reviewer --provider dsh --model deepseek-v4-pro --dsh-mode native <repo>`
 - *"Switch reviewer to Gemini Carbon"* → `tri-run reviewer --provider agy --model gemini-4-carbon-high --effort high <repo>`
@@ -128,6 +129,7 @@ Never write implementation code yourself when `can_edit_code = false`. Dispatch 
   "Interface, scope, files, and acceptance criteria..."
 ```
 - Iterate on the same worker session with `--resume <session_id>`.
+- **Briefing GPT-6.3 Astra (`codex`)**: include concise `OUTCOME:`, `PROOF:` (exact command that proves done), and optional `TIME:` budget (e.g., `TIME: quick 3-min check` vs `TIME: take 15 min, be thorough`). For `--effort persistent`, always include measurable `DONE WHEN:` + `BUDGET:` + `NEVER SUBSTITUTE` and run in the background.
 - **Orchestrator verification**: inspect `git diff` and run the test/build suite yourself.
 
 ### C. Frontend UI / Visual / Layout (`ui_designer`)

@@ -98,7 +98,18 @@ EFFORT_OPTIONS: list[tuple[str, str]] = [
     ("high", "high — deep reasoning"),
     ("xhigh", "xhigh — maximum thoroughness"),
     ("max", "max — highest available effort"),
+    ("persistent", "persistent — Codex GPT-6.3 Astra autonomous loop (up to 24h)"),
 ]
+
+
+def effort_menu_options(provider: str) -> list[tuple[str, str, bool]]:
+    opts: list[tuple[str, str, bool]] = []
+    for val, lbl in EFFORT_OPTIONS:
+        if val == "persistent" and provider != "codex":
+            opts.append((val, f"{lbl} [codex only]", True))
+        else:
+            opts.append((val, lbl, False))
+    return opts
 
 
 def discover_agy_models() -> list[tuple[str, str]]:
@@ -256,6 +267,12 @@ def validate_toml_config(
                 if eff is not None and eff != "" and eff not in tc.VALID_EFFORTS:
                     errors.append(
                         f"[roles.{rname}].effort='{eff}' is invalid (allowed: {', '.join(tc.VALID_EFFORTS)})."
+                    )
+                eff_prov_check = prov or base_cfg.get("roles", {}).get(rname, {}).get("provider")
+                if eff == "persistent" and eff_prov_check and eff_prov_check != "codex":
+                    errors.append(
+                        f"[roles.{rname}].effort='persistent' is only supported for provider='codex' "
+                        f"(got provider='{eff_prov_check}')."
                     )
                 mode = rc.get("mode")
                 if mode is not None and mode not in tc.VALID_MODES:
@@ -591,7 +608,7 @@ def run_tui(target_dir: Path, initial_scope: str) -> int:
                     new_model = entered
                 new_effort = select_menu(
                     f"{rname} · Reasoning Effort",
-                    [(val, lbl, False) for val, lbl in EFFORT_OPTIONS],
+                    effort_menu_options(new_prov),
                 )
                 if new_effort is None:
                     continue
@@ -743,7 +760,7 @@ def run_tui(target_dir: Path, initial_scope: str) -> int:
 
             # Effort selection
             cur_effort = rc.get("effort", "")
-            eff_opts = [(val, lbl, False) for val, lbl in EFFORT_OPTIONS]
+            eff_opts = effort_menu_options(new_prov)
             eff_idx = next((i for i, o in enumerate(eff_opts) if o[0] == cur_effort), 0)
             new_effort = select_menu(f"{role} · Reasoning Effort", eff_opts, initial_index=eff_idx)
             if new_effort is None:
@@ -854,7 +871,7 @@ def parse_args() -> argparse.Namespace:
         "--effort",
         default="",
         choices=("", "default", *tc.VALID_EFFORTS),
-        help="Reasoning effort (default|low|medium|high|xhigh|max).",
+        help="Reasoning effort (default|low|medium|high|xhigh|max|persistent).",
     )
     s_add.add_argument("--mode", default="write", choices=tc.VALID_MODES, help="Execution mode (write|read-only|restricted).")
     s_add.add_argument(
@@ -888,7 +905,7 @@ def parse_args() -> argparse.Namespace:
     s_set.add_argument(
         "--effort",
         choices=("", "default", *tc.VALID_EFFORTS),
-        help="Reasoning effort (default|low|medium|high|xhigh|max).",
+        help="Reasoning effort (default|low|medium|high|xhigh|max|persistent).",
     )
     s_set.add_argument("--mode", choices=tc.VALID_MODES, help="For custom roles: execution mode.")
     s_set.add_argument(
@@ -1020,6 +1037,13 @@ def main() -> int:
             return 2
         model_val = "" if args.model.strip().lower() == "default" else args.model.strip()
         effort_val = "" if args.effort == "default" else args.effort
+        if effort_val == "persistent" and args.provider != "codex":
+            print(
+                f"[tri-config] Error: effort='persistent' is only supported for provider='codex' "
+                f"(got provider='{args.provider}').",
+                file=sys.stderr,
+            )
+            return 2
         dsh_mode_val = "" if args.dsh_mode == "default" else args.dsh_mode
         dsh_perm_val = "" if args.dsh_permission_mode == "default" else args.dsh_permission_mode
         if model_val and args.ban:
@@ -1092,6 +1116,18 @@ def main() -> int:
             new_model = "" if args.model.strip().lower() == "default" else args.model.strip()
 
         eff_provider = args.provider or merged_cfg.get("roles", {}).get(args.role, {}).get("provider")
+        eff_effort = (
+            ("" if args.effort == "default" else args.effort)
+            if args.effort is not None
+            else merged_cfg.get("roles", {}).get(args.role, {}).get("effort", "")
+        )
+        if eff_effort == "persistent" and eff_provider and eff_provider != "codex":
+            print(
+                f"[tri-config] Error: effort='persistent' is only supported for provider='codex' "
+                f"(got provider='{eff_provider}').",
+                file=sys.stderr,
+            )
+            return 2
         banned = list(merged_cfg.get("roles", {}).get(args.role, {}).get("banned_models", []))
         if banned and new_model and not args.allow_banned:
             hit = tc.match_banned_model(new_model, banned, provider=eff_provider)
