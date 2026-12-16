@@ -17,7 +17,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+VALID_EFFORTS = ("low", "medium", "high", "xhigh", "max", "persistent")
 
 PREAMBLE = """\
 [Orchestrator Dispatch Rules]
@@ -48,7 +48,7 @@ def parse_args() -> argparse.Namespace:
         "--effort",
         choices=VALID_EFFORTS,
         default=os.environ.get("TRI_CODEX_EFFORT") or None,
-        help="Optional reasoning effort override (low|medium|high|xhigh|max).",
+        help="Optional reasoning effort override (low|medium|high|xhigh|max|persistent).",
     )
     p.add_argument(
         "--read-only",

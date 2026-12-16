@@ -119,8 +119,12 @@ scripts/tri-run worker --provider agy --model gemini-4-carbon-high /path/to/repo
 scripts/tri-run reviewer --round 1 /path/to/repo
 
 # Run an independent read-only walkthrough with DeepSeek Harness in Code Mode
-scripts/tri-run worker --provider dsh --model deepseek-v4-flash --dsh-mode code --read-only \
+scripts/tri-run worker --provider dsh --model deepseek-flash --dsh-mode code --read-only \
   /path/to/repo "Walk through this repo and report concrete bugs or architectural risks"
+
+# Override a Codex role (e.g. qa-worker on gpt-6.3-astra) to Persistent Mode for a hard task
+scripts/tri-run qa-worker --effort persistent /path/to/repo \
+  "OUTCOME: ... DONE WHEN: pytest passes. BUDGET: stop at 2h or when done. NEVER SUBSTITUTE."
 
 # Switch Reviewer to Codex Astra
 scripts/tri-run reviewer --provider codex --model gpt-6.2-astra /path/to/repo
